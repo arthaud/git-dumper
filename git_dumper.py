@@ -399,19 +399,62 @@ class FindObjectsWorker(DownloadWorker):
         return get_referenced_sha1(obj_file)
 
 
-def sanitize_file(filepath):
-    """ Inplace comment out possibly unsafe lines based on regex """
-    assert os.path.isfile(filepath), "%s is not a file" % filepath
+def disable_unsafe_git_files(git_dir=".git"):
+    """ Neutralize attacker-controlled files that git would execute.
 
-    UNSAFE=r"^\s*fsmonitor|sshcommand|askpass|editor|pager"
+    git-dumper downloads a .git directory from a server the operator does not
+    control, so every byte in it is attacker-chosen. Several git config keys
+    (core.fsmonitor, core.pager, core.sshCommand, filter.<name>.smudge, ...)
+    and hooks run arbitrary commands as soon as git touches the repository.
 
-    with open(filepath, 'r+') as f:
-        content = f.read()
-        modified_content = re.sub(UNSAFE, r'# \g<0>', content, flags=re.IGNORECASE)
-        if content != modified_content:
-            printf("Warning: '%s' file was altered\n" % filepath)
-            f.seek(0)
-            f.write(modified_content)
+    Rather than maintain a blocklist of dangerous config keys (fragile: git
+    keeps adding keys that can run commands, and the filter/attributes vector
+    needs no listed key at all), we rename every per-GIT_DIR config file and
+    every hook out of the path where git would read or run it, so git falls
+    back to safe defaults. The original bytes are kept with a `.disabled`
+    suffix for manual inspection. This covers the root repository as well as
+    nested submodule (.git/modules/*) and worktree (.git/worktrees/*) GIT_DIRs.
+
+    Note: .gitattributes is deliberately left in place. It is ordinary tracked
+    source the operator wants, and it cannot run anything on its own -- the
+    smudge/clean command it names lives in config, which this function
+    neutralizes.
+    """
+    config_paths = []
+    hook_paths = []
+
+    for dirpath, dirnames, filenames in os.walk(git_dir):
+        in_hooks_dir = os.path.basename(dirpath) == "hooks"
+        for filename in filenames:
+            if filename == "config":
+                # A `config` file is a GIT_DIR config only at the root or
+                # inside modules/worktrees; a stray tracked file named
+                # "config" elsewhere is harmless, but renaming it is safe too.
+                config_paths.append(os.path.join(dirpath, filename))
+            elif in_hooks_dir and not filename.endswith(".sample"):
+                # git never runs *.sample; any other hook file could execute.
+                hook_paths.append(os.path.join(dirpath, filename))
+
+    renamed = []
+    for path in config_paths + hook_paths:
+        target = path + ".disabled"
+        try:
+            os.replace(path, target)
+            renamed.append(path)
+        except OSError as e:
+            printf(
+                "Warning: could not disable '%s': %s\n",
+                path,
+                e,
+                file=sys.stderr,
+            )
+
+    if renamed:
+        printf(
+            "[-] Disabled %d attacker-controlled file(s), renamed to *.disabled: %s\n",
+            len(renamed),
+            ", ".join(renamed),
+        )
 
 
 def fetch_git(url, directory, jobs, retry, timeout, http_headers, branches=None, client_cert_p12=None, client_cert_p12_password=None, method="GET", any_status=False):
@@ -496,8 +539,8 @@ def fetch_git(url, directory, jobs, retry, timeout, http_headers, branches=None,
 
         os.chdir(directory)
 
-        printf("[-] Sanitizing .git/config\n")
-        sanitize_file(".git/config")
+        printf("[-] Disabling attacker-controlled config and hooks\n")
+        disable_unsafe_git_files(".git")
 
         printf("[-] Running git checkout .\n")
         subprocess.check_call(["git", "checkout", "."], env=environment)
@@ -716,7 +759,7 @@ def fetch_git(url, directory, jobs, retry, timeout, http_headers, branches=None,
     # git checkout
     printf("[-] Running git checkout .\n")
     os.chdir(directory)
-    sanitize_file(".git/config")
+    disable_unsafe_git_files(".git")
 
     # ignore errors
     subprocess.call(

@@ -31,7 +31,7 @@ positional arguments:
   URL                   url
   DIR                   output directory
 
-optional arguments:
+options:
   -h, --help            show this help message and exit
   --proxy PROXY         use the specified proxy
   -X METHOD, --method METHOD
@@ -39,6 +39,10 @@ optional arguments:
   --any-status          accept any HTTP status code as long as the body is
                         non-empty and not HTML (e.g. targets that return 500
                         but still serve content)
+  --client-cert-p12 CLIENT_CERT_P12
+                        client certificate in PKCS#12 format
+  --client-cert-p12-password CLIENT_CERT_P12_PASSWORD
+                        password for the client certificate
   -j JOBS, --jobs JOBS  number of simultaneous requests
   -r RETRY, --retry RETRY
                         number of request attempts before giving up
@@ -48,12 +52,11 @@ optional arguments:
                         user-agent to use for requests
   -H HEADER, --header HEADER
                         additional http headers, e.g `NAME=VALUE`
-  --client-cert-p12 CLIENT_CERT_P12
-                        client certificate in PKCS#12 format
-  --client-cert-p12-password CLIENT_CERT_P12_PASSWORD
-                        password for the client certificate
-  -b BRANCH, --branch BRANCH
-                        additional branch name to check for (repeatable)
+  -b BRANCHES, --branch BRANCHES
+                        additional branch names to check for, e.g. `-b dev -b
+                        prod`. The default branches (`main`, `master`,
+                        `staging`, `production`, `development`) are always
+                        checked.
 ```
 
 ### Example
@@ -87,12 +90,18 @@ git-dumper --any-status http://website.com/.git ~/website
 ```
 
 
-### Disclaimer
+### Security
 
-**Use this software at your own risk!**
+git-dumper downloads a `.git` directory from a server you do not control, so
+every byte in it is attacker-chosen. Recent versions mitigate the known
+code-execution vectors: attacker-controlled `config` files and hooks are
+renamed aside (to `*.disabled`) before git runs, and a crafted `.git/index`
+that would write files outside the output directory is rejected.
 
-You should know that if the repository you are downloading is controlled by an attacker,
-this could lead to remote code execution on your machine.
+This reduces the risk but does not eliminate it — running `git` against a
+repository from an untrusted source is inherently risky. When dumping a target
+you do not trust, prefer an isolated environment (a container or throwaway VM),
+and **use this software at your own risk.**
 
 ## Build from source
 

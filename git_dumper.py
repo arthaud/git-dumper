@@ -457,6 +457,89 @@ def disable_unsafe_git_files(git_dir=".git"):
         )
 
 
+def index_escapes_output_dir(directory):
+    """ Return the list of .git/index paths that would escape the output dir.
+
+    git-dumper downloads .git/index verbatim from an untrusted server and then
+    runs `git checkout .`, which writes each tracked blob to the path the index
+    names. A crafted index can carry absolute or `../..` paths, so checkout
+    writes files anywhere on the operator's machine (e.g. ~/.ssh/authorized_keys,
+    a shell rc file). git refuses to *record* such a path, so it can only arrive
+    through a downloaded index -- which is exactly what we have here.
+
+    Paths are enumerated with `git ls-files -z`: that is git's own index reader,
+    so it reports the same paths `git checkout .` will act on (verified: a
+    `../../` entry shows up here and does escape on checkout). An entry is
+    rejected when it is absolute, contains a `..` component, or resolves outside
+    the output root. Must be called from the repository root (cwd == directory).
+    Returns an empty list when the index is absent or entirely safe.
+    """
+    if not os.path.isfile(os.path.join(".git", "index")):
+        return []
+
+    try:
+        output = subprocess.check_output(
+            ["git", "ls-files", "-z"], stderr=subprocess.DEVNULL
+        )
+    except (subprocess.CalledProcessError, OSError) as e:
+        # Can't enumerate the index -> can't prove checkout is safe.
+        printf(
+            "Warning: could not read .git/index (%s); treating as unsafe\n",
+            e,
+            file=sys.stderr,
+        )
+        return ["<unreadable index>"]
+
+    root = os.path.realpath(directory)
+    unsafe = []
+
+    for raw in output.split(b"\x00"):
+        if not raw:
+            continue
+
+        path = raw.decode("utf-8", "surrogateescape")
+        components = path.replace("\\", "/").split("/")
+        resolved = os.path.realpath(os.path.join(root, path))
+
+        try:
+            escapes = os.path.commonpath([resolved, root]) != root
+        except ValueError:
+            # Different drive on Windows, or mixed path kinds: not under root.
+            escapes = True
+
+        if os.path.isabs(path) or ".." in components or escapes:
+            unsafe.append(path)
+
+    return unsafe
+
+
+def checkout_is_safe(directory):
+    """ Decide whether `git checkout .` can be run against the dumped index.
+
+    If the downloaded index names paths that escape the output directory, rename
+    it to .git/index.disabled (so a later manual checkout can't fire it either)
+    and return False. Returns True when checkout is safe. Call from the
+    repository root (cwd == directory).
+    """
+    unsafe = index_escapes_output_dir(directory)
+    if not unsafe:
+        return True
+
+    os.replace(
+        os.path.join(".git", "index"), os.path.join(".git", "index.disabled")
+    )
+    printf(
+        "error: refusing to run 'git checkout .': .git/index names %d path(s) "
+        "that escape the output directory: %s\n"
+        "The index was renamed to .git/index.disabled; .git is left intact for "
+        "manual inspection.\n",
+        len(unsafe),
+        ", ".join(unsafe[:10]) + (" ..." if len(unsafe) > 10 else ""),
+        file=sys.stderr,
+    )
+    return False
+
+
 def fetch_git(url, directory, jobs, retry, timeout, http_headers, branches=None, client_cert_p12=None, client_cert_p12_password=None, method="GET", any_status=False):
     """ Dump a git repository into the output directory """
 
@@ -541,6 +624,9 @@ def fetch_git(url, directory, jobs, retry, timeout, http_headers, branches=None,
 
         printf("[-] Disabling attacker-controlled config and hooks\n")
         disable_unsafe_git_files(".git")
+
+        if not checkout_is_safe("."):
+            return 1
 
         printf("[-] Running git checkout .\n")
         subprocess.check_call(["git", "checkout", "."], env=environment)
@@ -757,10 +843,13 @@ def fetch_git(url, directory, jobs, retry, timeout, http_headers, branches=None,
     )
 
     # git checkout
-    printf("[-] Running git checkout .\n")
     os.chdir(directory)
     disable_unsafe_git_files(".git")
 
+    if not checkout_is_safe("."):
+        return 1
+
+    printf("[-] Running git checkout .\n")
     # ignore errors
     subprocess.call(
         ["git", "checkout", "."],

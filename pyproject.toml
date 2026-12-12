@@ -6,7 +6,7 @@ readme = "README.md"
 license = { text = "MIT" }
 authors = [{ name = "Maxime Arthaud", email = "maxime@arthaud.me" }]
 keywords = ["dump", "git", "repository", "security", "vulnerability", "ctf"]
-requires-python = ">=3.8"
+requires-python = ">=3.11"
 classifiers = [
     "Development Status :: 5 - Production/Stable",
     "License :: OSI Approved :: MIT License",
@@ -35,12 +35,14 @@ py-modules = ["git_dumper"]
 
 [dependency-groups]
 dev = [
+    "pyrefly>=1.5.3",
     "ruff>=0.17.7",
+    "types-pysocks>=1.7.1.20261204",
 ]
 
 [tool.ruff]
 line-length = 79
-target-version = "py38"
+target-version = "py311"
 
 [tool.ruff.lint]
 # pycodestyle errors (E), pyflakes (F), isort (I), pyupgrade (UP),
@@ -54,3 +56,8 @@ ignore = [
     # printf() helper that treats the format string as data.
     "UP031",
 ]
+
+[tool.pyrefly]
+# git_dumper.py is the whole codebase; keep the checker off the .venv.
+project-includes = ["git_dumper.py"]
+python-version = "3.11"

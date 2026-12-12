@@ -130,12 +130,14 @@ docker compose run --rm git-dumper http://website.com/.git /dump
 ## Development
 
 This project uses [`ruff`](https://docs.astral.sh/ruff/) for formatting and
-linting. It is declared as a dev dependency, so `uv sync` installs it.
+linting and [`pyrefly`](https://pyrefly.org/) for type checking. They are
+declared as dev dependencies, so `uv sync` installs them.
 
-Check linting and formatting:
+Check linting, formatting and types:
 ```
 uv run ruff check .
 uv run ruff format --check .
+uv run pyrefly check
 ```
 
 Automatically fix lint issues and reformat the code:

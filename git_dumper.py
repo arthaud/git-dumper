@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+from __future__ import annotations
+
 import argparse
 import multiprocessing
 import ntpath
@@ -10,19 +12,24 @@ import subprocess
 import sys
 import traceback
 import urllib.parse
+from collections.abc import Iterable
 from contextlib import closing
+from typing import Any, TextIO
 
 import bs4
 import dulwich.index
+import dulwich.object_format
 import dulwich.objects
 import dulwich.pack
 import requests
+import requests.adapters
 import socks
 import urllib3
+from requests.structures import CaseInsensitiveDict
 from requests_pkcs12 import Pkcs12Adapter
 
 
-def printf(fmt, *args, file=sys.stdout):
+def printf(fmt: str, *args: object, file: TextIO = sys.stdout) -> None:
     if args:
         fmt = fmt % args
 
@@ -30,7 +37,7 @@ def printf(fmt, *args, file=sys.stdout):
     file.flush()
 
 
-def is_html(response):
+def is_html(response: requests.Response) -> bool:
     """Return True if the response is a HTML webpage"""
     return (
         "Content-Type" in response.headers
@@ -38,7 +45,7 @@ def is_html(response):
     )
 
 
-def is_safe_path(path, directory):
+def is_safe_path(path: str, directory: str) -> bool:
     """Return True if writing attacker-controlled `path` stays in `directory`.
 
     Reject absolute paths and any `..` component. Backslashes are normalized to
@@ -61,14 +68,19 @@ def is_safe_path(path, directory):
         return False
 
 
-def get_indexed_files(response, directory):
+def get_indexed_files(
+    response: requests.Response, directory: str
+) -> list[str]:
     """Return all the files in the directory index webpage"""
     html = bs4.BeautifulSoup(response.text, "html.parser")
     files = []
 
     for link in html.find_all("a"):
-        url = urllib.parse.urlparse(link.get("href"))
+        href = link.get("href")
+        if not isinstance(href, str):
+            continue
 
+        url = urllib.parse.urlparse(href)
         if (
             url.path
             and is_safe_path(url.path, directory)
@@ -80,7 +92,9 @@ def get_indexed_files(response, directory):
     return files
 
 
-def verify_response(response, any_status=False):
+def verify_response(
+    response: requests.Response, any_status: bool = False
+) -> tuple[bool, str]:
     if not any_status and response.status_code != 200:
         return (
             False,
@@ -97,10 +111,10 @@ def verify_response(response, any_status=False):
     ):
         return False, "[-] %s/%s responded with HTML\n"
     else:
-        return True, True
+        return True, ""
 
 
-def create_intermediate_dirs(path):
+def create_intermediate_dirs(path: str) -> None:
     """Create intermediate directories, if necessary"""
 
     dirname, basename = os.path.split(path)
@@ -112,7 +126,7 @@ def create_intermediate_dirs(path):
             pass  # race condition
 
 
-def get_referenced_sha1(obj_file):
+def get_referenced_sha1(obj_file: dulwich.objects.ShaFile) -> list[str]:
     """Return all the referenced SHA1 in the given object file"""
     objs = []
 
@@ -140,14 +154,19 @@ def get_referenced_sha1(obj_file):
 class Worker(multiprocessing.Process):
     """Worker for process_tasks"""
 
-    def __init__(self, pending_tasks, tasks_done, args):
+    def __init__(
+        self,
+        pending_tasks: multiprocessing.Queue[Any],
+        tasks_done: multiprocessing.Queue[Any],
+        args: tuple[Any, ...],
+    ) -> None:
         super().__init__()
         self.daemon = True
         self.pending_tasks = pending_tasks
         self.tasks_done = tasks_done
         self.args = args
 
-    def run(self):
+    def run(self) -> None:
         # initialize process
         self.init(*self.args)
 
@@ -171,22 +190,52 @@ class Worker(multiprocessing.Process):
 
             self.tasks_done.put(result)
 
-    def init(self, *args):
+    def init(
+        self,
+        url: str,
+        directory: str,
+        retry: int,
+        timeout: int,
+        http_headers: dict[str, str],
+        client_cert_p12: str | None = None,
+        client_cert_p12_password: str | None = None,
+        method: str = "GET",
+        any_status: bool = False,
+    ) -> None:
         raise NotImplementedError
 
-    def do_task(self, task, *args):
+    def do_task(
+        self,
+        task: str,
+        /,
+        url: str,
+        directory: str,
+        retry: int,
+        timeout: int,
+        http_headers: dict[str, str],
+        client_cert_p12: str | None = None,
+        client_cert_p12_password: str | None = None,
+        method: str = "GET",
+        any_status: bool = False,
+    ) -> list[str]:
         raise NotImplementedError
 
 
-def process_tasks(initial_tasks, worker, jobs, args=(), tasks_done=None):
+def process_tasks(
+    initial_tasks: Iterable[str],
+    worker: type[Worker],
+    jobs: int,
+    args: tuple[Any, ...] = (),
+    tasks_done: set[str] | None = None,
+) -> None:
     """Process tasks in parallel"""
 
     if not initial_tasks:
         return
 
     tasks_seen = set(tasks_done) if tasks_done else set()
-    pending_tasks = multiprocessing.Queue()
-    tasks_done = multiprocessing.Queue()
+    pending_tasks: multiprocessing.Queue[Any] = multiprocessing.Queue()
+    done_queue: multiprocessing.Queue[Any] = multiprocessing.Queue()
     num_pending_tasks = 0
 
     # add all initial tasks in the queue
@@ -199,7 +248,7 @@ def process_tasks(initial_tasks, worker, jobs, args=(), tasks_done=None):
             tasks_seen.add(task)
 
     # initialize processes
-    processes = [worker(pending_tasks, tasks_done, args) for _ in range(jobs)]
+    processes = [worker(pending_tasks, done_queue, args) for _ in range(jobs)]
 
     # launch them all
     for p in processes:
@@ -207,7 +256,7 @@ def process_tasks(initial_tasks, worker, jobs, args=(), tasks_done=None):
 
     # collect task results
     while num_pending_tasks > 0:
-        task_result = tasks_done.get(block=True)
+        task_result = done_queue.get(block=True)
         num_pending_tasks -= 1
 
         for task in task_result:
@@ -232,19 +281,19 @@ class DownloadWorker(Worker):
 
     def init(
         self,
-        url,
-        directory,
-        retry,
-        timeout,
-        http_headers,
-        client_cert_p12=None,
-        client_cert_p12_password=None,
-        method="GET",
-        any_status=False,
-    ):
+        url: str,
+        directory: str,
+        retry: int,
+        timeout: int,
+        http_headers: dict[str, str],
+        client_cert_p12: str | None = None,
+        client_cert_p12_password: str | None = None,
+        method: str = "GET",
+        any_status: bool = False,
+    ) -> None:
         self.session = requests.Session()
         self.session.verify = False
-        self.session.headers = http_headers
+        self.session.headers = CaseInsensitiveDict(http_headers)
         if client_cert_p12:
             self.session.mount(
                 url,
@@ -260,17 +309,18 @@ class DownloadWorker(Worker):
 
     def do_task(
         self,
-        filepath,
-        url,
-        directory,
-        retry,
-        timeout,
-        http_headers,
-        client_cert_p12=None,
-        client_cert_p12_password=None,
-        method="GET",
-        any_status=False,
-    ):
+        filepath: str,
+        /,
+        url: str,
+        directory: str,
+        retry: int,
+        timeout: int,
+        http_headers: dict[str, str],
+        client_cert_p12: str | None = None,
+        client_cert_p12_password: str | None = None,
+        method: str = "GET",
+        any_status: bool = False,
+    ) -> list[str]:
         if os.path.isfile(os.path.join(directory, filepath)):
             printf("[-] Already downloaded %s/%s\n", url, filepath)
             return []
@@ -312,17 +362,18 @@ class RecursiveDownloadWorker(DownloadWorker):
 
     def do_task(
         self,
-        filepath,
-        url,
-        directory,
-        retry,
-        timeout,
-        http_headers,
-        client_cert_p12=None,
-        client_cert_p12_password=None,
-        method="GET",
-        any_status=False,
-    ):
+        filepath: str,
+        /,
+        url: str,
+        directory: str,
+        retry: int,
+        timeout: int,
+        http_headers: dict[str, str],
+        client_cert_p12: str | None = None,
+        client_cert_p12_password: str | None = None,
+        method: str = "GET",
+        any_status: bool = False,
+    ) -> list[str]:
         if os.path.isfile(os.path.join(directory, filepath)):
             printf("[-] Already downloaded %s/%s\n", url, filepath)
             return []
@@ -379,17 +430,18 @@ class FindRefsWorker(DownloadWorker):
 
     def do_task(
         self,
-        filepath,
-        url,
-        directory,
-        retry,
-        timeout,
-        http_headers,
-        client_cert_p12=None,
-        client_cert_p12_password=None,
-        method="GET",
-        any_status=False,
-    ):
+        filepath: str,
+        /,
+        url: str,
+        directory: str,
+        retry: int,
+        timeout: int,
+        http_headers: dict[str, str],
+        client_cert_p12: str | None = None,
+        client_cert_p12_password: str | None = None,
+        method: str = "GET",
+        any_status: bool = False,
+    ) -> list[str]:
         response = self.session.request(
             method,
             "%s/%s" % (url, filepath),
@@ -415,10 +467,10 @@ class FindRefsWorker(DownloadWorker):
         # find refs
         tasks = []
 
-        for ref in re.findall(
+        for ref_match in re.findall(
             r"(refs(/[a-zA-Z0-9\-\.\_\*]+)+)", response.text
         ):
-            ref = ref[0]
+            ref = ref_match[0]
             if not ref.endswith("*") and is_safe_path(ref, directory):
                 tasks.append(".git/%s" % ref)
                 tasks.append(".git/logs/%s" % ref)
@@ -431,17 +483,18 @@ class FindObjectsWorker(DownloadWorker):
 
     def do_task(
         self,
-        obj,
-        url,
-        directory,
-        retry,
-        timeout,
-        http_headers,
-        client_cert_p12=None,
-        client_cert_p12_password=None,
-        method="GET",
-        any_status=False,
-    ):
+        obj: str,
+        /,
+        url: str,
+        directory: str,
+        retry: int,
+        timeout: int,
+        http_headers: dict[str, str],
+        client_cert_p12: str | None = None,
+        client_cert_p12_password: str | None = None,
+        method: str = "GET",
+        any_status: bool = False,
+    ) -> list[str]:
         filepath = ".git/objects/%s/%s" % (obj[:2], obj[2:])
 
         if os.path.isfile(os.path.join(directory, filepath)):
@@ -478,7 +531,7 @@ class FindObjectsWorker(DownloadWorker):
         return get_referenced_sha1(obj_file)
 
 
-def disable_unsafe_git_files(git_dir=".git"):
+def disable_unsafe_git_files(git_dir: str = ".git") -> None:
     """Neutralize attacker-controlled files that git would execute.
 
     git-dumper downloads a .git directory from a server the operator does not
@@ -536,7 +589,7 @@ def disable_unsafe_git_files(git_dir=".git"):
         )
 
 
-def index_escapes_output_dir(directory):
+def index_escapes_output_dir(directory: str) -> list[str]:
     """Return the list of .git/index paths that would escape the output dir.
 
     git-dumper downloads .git/index verbatim from an untrusted server and then
@@ -592,7 +645,7 @@ def index_escapes_output_dir(directory):
     return unsafe
 
 
-def checkout_is_safe(directory):
+def checkout_is_safe(directory: str) -> bool:
     """Decide whether `git checkout .` can be run against the dumped index.
 
     If the downloaded index names paths that escape the output directory, rename
@@ -620,18 +673,18 @@ def checkout_is_safe(directory):
 
 
 def fetch_git(
-    url,
-    directory,
-    jobs,
-    retry,
-    timeout,
-    http_headers,
-    branches=None,
-    client_cert_p12=None,
-    client_cert_p12_password=None,
-    method="GET",
-    any_status=False,
-):
+    url: str,
+    directory: str,
+    jobs: int,
+    retry: int,
+    timeout: int,
+    http_headers: dict[str, str],
+    branches: list[str] | None = None,
+    client_cert_p12: str | None = None,
+    client_cert_p12_password: str | None = None,
+    method: str = "GET",
+    any_status: bool = False,
+) -> int:
     """Dump a git repository into the output directory"""
 
     assert os.path.isdir(directory), "%s is not a directory" % directory
@@ -641,7 +694,7 @@ def fetch_git(
 
     session = requests.Session()
     session.verify = False
-    session.headers = http_headers
+    session.headers = CaseInsensitiveDict(http_headers)
     if client_cert_p12:
         session.mount(
             url,
@@ -695,9 +748,12 @@ def fetch_git(
     environment = os.environ.copy()
     configured_proxy = socks.getdefaultproxy()
     if configured_proxy is not None:
+        proxy_type = configured_proxy[0]
+        assert isinstance(proxy_type, int)
         proxy_types = ["http", "socks4h", "socks5h"]
         environment["ALL_PROXY"] = (
-            f"http.proxy={proxy_types[configured_proxy[0]]}://{configured_proxy[1]}:{configured_proxy[2]}"
+            f"http.proxy={proxy_types[proxy_type]}://"
+            f"{configured_proxy[1]}:{configured_proxy[2]}"
         )
 
     # check for directory listing
@@ -894,8 +950,8 @@ def fetch_git(
 
     # find objects
     printf("[-] Finding objects\n")
-    objs = set()
-    packed_objs = set()
+    objs: set[str] = set()
+    packed_objs: set[str] = set()
 
     # .git/packed-refs, .git/info/refs, .git/refs/*, .git/logs/*
     files = [
@@ -922,9 +978,8 @@ def fetch_git(
         with open(filepath) as f:
             content = f.read()
 
-        for obj in re.findall(r"(^|\s)([a-f0-9]{40})($|\s)", content):
-            obj = obj[1]
-            objs.add(obj)
+        for obj_match in re.findall(r"(^|\s)([a-f0-9]{40})($|\s)", content):
+            objs.add(obj_match[1])
 
     # use .git/index to find objects
     index_path = os.path.join(directory, ".git", "index")
@@ -1014,7 +1069,7 @@ def fetch_git(
     return 0
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(
         usage="git-dumper [options] URL DIR",
         description="Dump a git repository from a website.",

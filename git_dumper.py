@@ -30,11 +30,8 @@ from requests.structures import CaseInsensitiveDict
 from requests_pkcs12 import Pkcs12Adapter
 
 
-def printf(fmt: str, *args: object, file: TextIO = sys.stdout) -> None:
-    if args:
-        fmt = fmt % args
-
-    file.write(fmt)
+def printf(msg: str, *, file: TextIO = sys.stdout) -> None:
+    file.write(msg)
     file.flush()
 
 
@@ -96,21 +93,23 @@ def get_indexed_files(
 def verify_response(
     response: requests.Response, any_status: bool = False
 ) -> tuple[bool, str]:
+    """Return (is_valid, reason). `reason` is empty when the response is valid,
+    otherwise a short phrase describing why it was rejected."""
     if not any_status and response.status_code != 200:
         return (
             False,
-            f"[-] %s/%s responded with status code {response.status_code}\n",
+            f"responded with status code {response.status_code}",
         )
     elif (
         "Content-Length" in response.headers
         and response.headers["Content-Length"] == 0
     ):
-        return False, "[-] %s/%s responded with a zero-length body\n"
+        return False, "responded with a zero-length body"
     elif (
         "Content-Type" in response.headers
         and "text/html" in response.headers["Content-Type"]
     ):
-        return False, "[-] %s/%s responded with HTML\n"
+        return False, "responded with HTML"
     else:
         return True, ""
 
@@ -145,7 +144,7 @@ def get_referenced_sha1(obj_file: dulwich.objects.ShaFile) -> list[str]:
         pass
     else:
         printf(
-            "error: unexpected object type: %r\n" % obj_file, file=sys.stderr
+            f"error: unexpected object type: {obj_file!r}\n", file=sys.stderr
         )
         sys.exit(1)
 
@@ -196,7 +195,7 @@ class Worker(multiprocessing.Process):
             try:
                 result = self.do_task(task, self.args)
             except Exception:
-                printf("Task %s raised exception:\n", task, file=sys.stderr)
+                printf(f"Task {task} raised exception:\n", file=sys.stderr)
                 traceback.print_exc()
                 result = []
 
@@ -291,28 +290,29 @@ class DownloadWorker(Worker):
 
     def do_task(self, filepath: str, /, args: WorkerArgs) -> list[str]:
         if os.path.isfile(os.path.join(args.directory, filepath)):
-            printf("[-] Already downloaded %s/%s\n", args.url, filepath)
+            printf(f"[-] Already downloaded {args.url}/{filepath}\n")
             return []
 
         with closing(
             self.session.request(
                 args.method,
-                "%s/%s" % (args.url, filepath),
+                f"{args.url}/{filepath}",
                 allow_redirects=False,
                 stream=True,
                 timeout=args.timeout,
             )
         ) as response:
             printf(
-                "[-] Fetching %s/%s [%d]\n",
-                args.url,
-                filepath,
-                response.status_code,
+                f"[-] Fetching {args.url}/{filepath} "
+                f"[{response.status_code}]\n"
             )
 
             valid, error_message = verify_response(response, args.any_status)
             if not valid:
-                printf(error_message, args.url, filepath, file=sys.stderr)
+                printf(
+                    f"[-] {args.url}/{filepath} {error_message}\n",
+                    file=sys.stderr,
+                )
                 return []
 
             abspath = os.path.abspath(os.path.join(args.directory, filepath))
@@ -331,23 +331,21 @@ class RecursiveDownloadWorker(DownloadWorker):
 
     def do_task(self, filepath: str, /, args: WorkerArgs) -> list[str]:
         if os.path.isfile(os.path.join(args.directory, filepath)):
-            printf("[-] Already downloaded %s/%s\n", args.url, filepath)
+            printf(f"[-] Already downloaded {args.url}/{filepath}\n")
             return []
 
         with closing(
             self.session.request(
                 args.method,
-                "%s/%s" % (args.url, filepath),
+                f"{args.url}/{filepath}",
                 allow_redirects=False,
                 stream=True,
                 timeout=args.timeout,
             )
         ) as response:
             printf(
-                "[-] Fetching %s/%s [%d]\n",
-                args.url,
-                filepath,
-                response.status_code,
+                f"[-] Fetching {args.url}/{filepath} "
+                f"[{response.status_code}]\n"
             )
 
             if (
@@ -369,7 +367,10 @@ class RecursiveDownloadWorker(DownloadWorker):
                     response, args.any_status
                 )
                 if not valid:
-                    printf(error_message, args.url, filepath, file=sys.stderr)
+                    printf(
+                        f"[-] {args.url}/{filepath} {error_message}\n",
+                        file=sys.stderr,
+                    )
                     return []
 
                 abspath = os.path.abspath(
@@ -391,20 +392,20 @@ class FindRefsWorker(DownloadWorker):
     def do_task(self, filepath: str, /, args: WorkerArgs) -> list[str]:
         response = self.session.request(
             args.method,
-            "%s/%s" % (args.url, filepath),
+            f"{args.url}/{filepath}",
             allow_redirects=False,
             timeout=args.timeout,
         )
         printf(
-            "[-] Fetching %s/%s [%d]\n",
-            args.url,
-            filepath,
-            response.status_code,
+            f"[-] Fetching {args.url}/{filepath} [{response.status_code}]\n"
         )
 
         valid, error_message = verify_response(response, args.any_status)
         if not valid:
-            printf(error_message, args.url, filepath, file=sys.stderr)
+            printf(
+                f"[-] {args.url}/{filepath} {error_message}\n",
+                file=sys.stderr,
+            )
             return []
 
         abspath = os.path.abspath(os.path.join(args.directory, filepath))
@@ -422,8 +423,8 @@ class FindRefsWorker(DownloadWorker):
         ):
             ref = ref_match[0]
             if not ref.endswith("*") and is_safe_path(ref, args.directory):
-                tasks.append(".git/%s" % ref)
-                tasks.append(".git/logs/%s" % ref)
+                tasks.append(f".git/{ref}")
+                tasks.append(f".git/logs/{ref}")
 
         return tasks
 
@@ -432,27 +433,28 @@ class FindObjectsWorker(DownloadWorker):
     """Find objects"""
 
     def do_task(self, obj: str, /, args: WorkerArgs) -> list[str]:
-        filepath = ".git/objects/%s/%s" % (obj[:2], obj[2:])
+        filepath = f".git/objects/{obj[:2]}/{obj[2:]}"
 
         if os.path.isfile(os.path.join(args.directory, filepath)):
-            printf("[-] Already downloaded %s/%s\n", args.url, filepath)
+            printf(f"[-] Already downloaded {args.url}/{filepath}\n")
         else:
             response = self.session.request(
                 args.method,
-                "%s/%s" % (args.url, filepath),
+                f"{args.url}/{filepath}",
                 allow_redirects=False,
                 timeout=args.timeout,
             )
             printf(
-                "[-] Fetching %s/%s [%d]\n",
-                args.url,
-                filepath,
-                response.status_code,
+                f"[-] Fetching {args.url}/{filepath} "
+                f"[{response.status_code}]\n"
             )
 
             valid, error_message = verify_response(response, args.any_status)
             if not valid:
-                printf(error_message, args.url, filepath, file=sys.stderr)
+                printf(
+                    f"[-] {args.url}/{filepath} {error_message}\n",
+                    file=sys.stderr,
+                )
                 return []
 
             abspath = os.path.abspath(os.path.join(args.directory, filepath))
@@ -512,17 +514,14 @@ def disable_unsafe_git_files(git_dir: str = ".git") -> None:
             renamed.append(path)
         except OSError as e:
             printf(
-                "Warning: could not disable '%s': %s\n",
-                path,
-                e,
+                f"Warning: could not disable '{path}': {e}\n",
                 file=sys.stderr,
             )
 
     if renamed:
         printf(
-            "[-] Disabled %d attacker-controlled file(s), renamed to *.disabled: %s\n",
-            len(renamed),
-            ", ".join(renamed),
+            f"[-] Disabled {len(renamed)} attacker-controlled file(s), "
+            f"renamed to *.disabled: {', '.join(renamed)}\n"
         )
 
 
@@ -553,8 +552,7 @@ def index_escapes_output_dir(directory: str) -> list[str]:
     except (subprocess.CalledProcessError, OSError) as e:
         # Can't enumerate the index -> can't prove checkout is safe.
         printf(
-            "Warning: could not read .git/index (%s); treating as unsafe\n",
-            e,
+            f"Warning: could not read .git/index ({e}); treating as unsafe\n",
             file=sys.stderr,
         )
         return ["<unreadable index>"]
@@ -597,13 +595,12 @@ def checkout_is_safe(directory: str) -> bool:
     os.replace(
         os.path.join(".git", "index"), os.path.join(".git", "index.disabled")
     )
+    listed = ", ".join(unsafe[:10]) + (" ..." if len(unsafe) > 10 else "")
     printf(
-        "error: refusing to run 'git checkout .': .git/index names %d path(s) "
-        "that escape the output directory: %s\n"
-        "The index was renamed to .git/index.disabled; .git is left intact for "
-        "manual inspection.\n",
-        len(unsafe),
-        ", ".join(unsafe[:10]) + (" ..." if len(unsafe) > 10 else ""),
+        f"error: refusing to run 'git checkout .': .git/index names "
+        f"{len(unsafe)} path(s) that escape the output directory: {listed}\n"
+        "The index was renamed to .git/index.disabled; .git is left intact "
+        "for manual inspection.\n",
         file=sys.stderr,
     )
     return False
@@ -624,7 +621,7 @@ def fetch_git(
 ) -> int:
     """Dump a git repository into the output directory"""
 
-    assert os.path.isdir(directory), "%s is not a directory" % directory
+    assert os.path.isdir(directory), f"{directory} is not a directory"
     assert jobs >= 1, "invalid number of jobs"
     assert retry >= 1, "invalid number of retries"
     assert timeout >= 1, "invalid timeout"
@@ -643,7 +640,7 @@ def fetch_git(
     else:
         session.mount(url, requests.adapters.HTTPAdapter(max_retries=retry))
     if os.listdir(directory):
-        printf("Warning: Destination '%s' is not empty\n", directory)
+        printf(f"Warning: Destination '{directory}' is not empty\n")
 
     # find base url
     url = url.rstrip("/")
@@ -656,27 +653,29 @@ def fetch_git(
 
     # check for /.git/HEAD
     try:
-        printf("[-] Testing %s/.git/HEAD ", url)
+        printf(f"[-] Testing {url}/.git/HEAD ")
         response = session.request(
             method,
-            "%s/.git/HEAD" % url,
+            f"{url}/.git/HEAD",
             timeout=timeout,
             allow_redirects=False,
         )
     except Exception as e:
-        printf("\nerror: Unable to connect to %s. Error: %s\n", url, e)
+        printf(f"\nerror: Unable to connect to {url}. Error: {e}\n")
         return 1
 
-    printf("[%d]\n", response.status_code)
+    printf(f"[{response.status_code}]\n")
 
     valid, error_message = verify_response(response, any_status)
     if not valid:
-        printf(error_message, url, "/.git/HEAD", file=sys.stderr)
+        printf(
+            f"[-] {url}/.git/HEAD {error_message}\n",
+            file=sys.stderr,
+        )
         return 1
     elif not re.match(r"^(ref:.*|[0-9a-f]{40}$)", response.text.strip()):
         printf(
-            "error: %s/.git/HEAD is not a git HEAD file\n",
-            url,
+            f"error: {url}/.git/HEAD is not a git HEAD file\n",
             file=sys.stderr,
         )
         return 1
@@ -694,9 +693,9 @@ def fetch_git(
         )
 
     # check for directory listing
-    printf("[-] Testing %s/.git/ ", url)
-    response = session.request(method, "%s/.git/" % url, allow_redirects=False)
-    printf("[%d]\n", response.status_code)
+    printf(f"[-] Testing {url}/.git/ ")
+    response = session.request(method, f"{url}/.git/", allow_redirects=False)
+    printf(f"[{response.status_code}]\n")
 
     if (
         (response.status_code == 200 or any_status)
@@ -822,7 +821,7 @@ def fetch_git(
     if branches:
         for branch in branches:
             if not re.match(r"^[A-Za-z0-9\-\._]+$", branch):
-                printf("Warning: ignoring invalid branch name '%s'\n", branch)
+                printf(f"Warning: ignoring invalid branch name '{branch}'\n")
                 continue
             tasks.extend(
                 [
@@ -865,8 +864,8 @@ def fetch_git(
             info_packs = f.read()
 
         for sha1 in re.findall(r"pack-([a-f0-9]{40})\.pack", info_packs):
-            tasks.append(".git/objects/pack/pack-%s.idx" % sha1)
-            tasks.append(".git/objects/pack/pack-%s.pack" % sha1)
+            tasks.append(f".git/objects/pack/pack-{sha1}.idx")
+            tasks.append(f".git/objects/pack/pack-{sha1}.pack")
 
     process_tasks(
         tasks,
@@ -930,8 +929,7 @@ def fetch_git(
                 objs.add(entry[1].decode())
         except Exception as e:
             printf(
-                "[-] Skipping unparseable .git/index: %s\n",
-                e,
+                f"[-] Skipping unparseable .git/index: {e}\n",
                 file=sys.stderr,
             )
 
@@ -962,9 +960,7 @@ def fetch_git(
                         objs |= set(get_referenced_sha1(obj_file))
                 except Exception as e:
                     printf(
-                        "[-] Skipping unparseable pack %s: %s\n",
-                        filename,
-                        e,
+                        f"[-] Skipping unparseable pack {filename}: {e}\n",
                         file=sys.stderr,
                     )
 
@@ -1083,15 +1079,15 @@ def main() -> None:
 
     # jobs
     if args.jobs < 1:
-        parser.error("invalid number of jobs, got `%d`" % args.jobs)
+        parser.error(f"invalid number of jobs, got `{args.jobs}`")
 
     # retry
     if args.retry < 1:
-        parser.error("invalid number of retries, got `%d`" % args.retry)
+        parser.error(f"invalid number of retries, got `{args.retry}`")
 
     # timeout
     if args.timeout < 1:
-        parser.error("invalid timeout, got `%d`" % args.timeout)
+        parser.error(f"invalid timeout, got `{args.timeout}`")
 
     # header
     http_headers = {"User-Agent": args.user_agent}
@@ -1100,8 +1096,7 @@ def main() -> None:
             tokens = header.split("=", maxsplit=1)
             if len(tokens) != 2:
                 parser.error(
-                    "http header must have the form NAME=VALUE, got `%s`"
-                    % header
+                    f"http header must have the form NAME=VALUE, got `{header}`"
                 )
             name, value = tokens
             http_headers[name.strip()] = value.strip()
@@ -1124,25 +1119,25 @@ def main() -> None:
                 break
 
         if not proxy_valid:
-            parser.error("invalid proxy, got `%s`" % args.proxy)
+            parser.error(f"invalid proxy, got `{args.proxy}`")
 
     # output directory
     if not os.path.exists(args.directory):
         os.makedirs(args.directory)
 
     if not os.path.isdir(args.directory):
-        parser.error("`%s` is not a directory" % args.directory)
+        parser.error(f"`{args.directory}` is not a directory")
 
     # client certificate
     if args.client_cert_p12:
         if not os.path.exists(args.client_cert_p12):
             parser.error(
-                "client certificate `%s` does not exist" % args.client_cert_p12
+                f"client certificate `{args.client_cert_p12}` does not exist"
             )
 
         if not os.path.isfile(args.client_cert_p12):
             parser.error(
-                "client certificate `%s` is not a file" % args.client_cert_p12
+                f"client certificate `{args.client_cert_p12}` is not a file"
             )
 
         if args.client_cert_p12_password is None:

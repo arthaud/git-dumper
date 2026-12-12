@@ -52,9 +52,6 @@ ignore = [
     # The formatter owns line length; it won't split long string literals,
     # so linting E501 on top only produces noise we cannot fix cleanly.
     "E501",
-    # git-dumper formats messages with `%` on purpose, routed through the
-    # printf() helper that treats the format string as data.
-    "UP031",
 ]
 
 [tool.pyrefly]

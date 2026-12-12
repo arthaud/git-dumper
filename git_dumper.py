@@ -16,7 +16,7 @@ from collections.abc import Iterable
 from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, TextIO
+from typing import TextIO
 
 import bs4
 import dulwich.index
@@ -115,27 +115,21 @@ def create_intermediate_dirs(path: Path) -> None:
 
 def get_referenced_sha1(obj_file: dulwich.objects.ShaFile) -> list[str]:
     """Return all the referenced SHA1 in the given object file"""
-    objs = []
-
-    if isinstance(obj_file, dulwich.objects.Commit):
-        objs.append(obj_file.tree.decode())
-
-        for parent in obj_file.parents:
-            objs.append(parent.decode())
-    elif isinstance(obj_file, dulwich.objects.Tree):
-        for item in obj_file.iteritems():
-            objs.append(item.sha.decode())
-    elif isinstance(obj_file, dulwich.objects.Blob):
-        pass
-    elif isinstance(obj_file, dulwich.objects.Tag):
-        pass
-    else:
-        printf(
-            f"error: unexpected object type: {obj_file!r}\n", file=sys.stderr
-        )
-        sys.exit(1)
-
-    return objs
+    match obj_file:
+        case dulwich.objects.Commit():
+            return [obj_file.tree.decode()] + [
+                parent.decode() for parent in obj_file.parents
+            ]
+        case dulwich.objects.Tree():
+            return [item.sha.decode() for item in obj_file.iteritems()]
+        case dulwich.objects.Blob() | dulwich.objects.Tag():
+            return []
+        case _:
+            printf(
+                f"error: unexpected object type: {obj_file!r}\n",
+                file=sys.stderr,
+            )
+            sys.exit(1)
 
 
 @dataclass(frozen=True)
@@ -158,8 +152,8 @@ class Worker(multiprocessing.Process):
 
     def __init__(
         self,
-        pending_tasks: multiprocessing.Queue[Any],
-        tasks_done: multiprocessing.Queue[Any],
+        pending_tasks: multiprocessing.Queue[str | None],
+        tasks_done: multiprocessing.Queue[list[str]],
         args: WorkerArgs,
     ) -> None:
         super().__init__()
@@ -212,8 +206,8 @@ def process_tasks(
         return
 
     tasks_seen = set(tasks_done) if tasks_done else set()
-    pending_tasks: multiprocessing.Queue[Any] = multiprocessing.Queue()
-    done_queue: multiprocessing.Queue[Any] = multiprocessing.Queue()
+    pending_tasks: multiprocessing.Queue[str | None] = multiprocessing.Queue()
+    done_queue: multiprocessing.Queue[list[str]] = multiprocessing.Queue()
     num_pending_tasks = 0
 
     # add all initial tasks in the queue
@@ -619,12 +613,8 @@ def fetch_git(
 
     # find base url
     url = url.rstrip("/")
-    if url.endswith("HEAD"):
-        url = url[:-4]
-    url = url.rstrip("/")
-    if url.endswith(".git"):
-        url = url[:-4]
-    url = url.rstrip("/")
+    url = url.removesuffix("HEAD").rstrip("/")
+    url = url.removesuffix(".git").rstrip("/")
 
     worker_args = WorkerArgs(
         url,

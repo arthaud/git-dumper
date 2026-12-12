@@ -105,14 +105,26 @@ and **use this software at your own risk.**
 
 ## Build from source
 
-Simply install the dependencies with pip:
+This project uses [`uv`](https://docs.astral.sh/uv/) for dependency management.
+Install the dependencies into a local environment with:
 ```
-pip install -r requirements.txt
+uv sync
 ```
 
-Then, simply use:
+Then run it through `uv`:
 ```
-./git_dumper.py http://website.com/.git ~/website
+uv run git-dumper http://website.com/.git ~/website
+```
+
+You can also run the script directly inside the environment:
+```
+uv run ./git_dumper.py http://website.com/.git ~/website
+```
+
+Alternatively, build and run it with Docker (see `docker-compose.yml`):
+```
+docker compose build
+docker compose run --rm git-dumper http://website.com/.git /dump
 ```
 
 ## How does it work?

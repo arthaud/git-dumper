@@ -1,3 +1,34 @@
+[project]
+name = "git-dumper"
+version = "1.0.10"
+description = "A tool to dump a git repository from a website"
+readme = "README.md"
+license = { text = "MIT" }
+authors = [{ name = "Maxime Arthaud", email = "maxime@arthaud.me" }]
+keywords = ["dump", "git", "repository", "security", "vulnerability", "ctf"]
+requires-python = ">=3.8"
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "License :: OSI Approved :: MIT License",
+    "Topic :: Security",
+]
+dependencies = [
+    "PySocks",
+    "requests",
+    "beautifulsoup4",
+    "dulwich",
+    "requests-pkcs12",
+]
+
+[project.urls]
+Homepage = "https://github.com/arthaud/git-dumper"
+
+[project.scripts]
+git-dumper = "git_dumper:main"
+
 [build-system]
 requires = ["setuptools>=42"]
 build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+py-modules = ["git_dumper"]

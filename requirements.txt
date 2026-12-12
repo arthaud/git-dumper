@@ -1,5 +1,0 @@
-PySocks
-requests
-beautifulsoup4
-dulwich
-requests-pkcs12

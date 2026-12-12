@@ -127,6 +127,26 @@ docker compose build
 docker compose run --rm git-dumper http://website.com/.git /dump
 ```
 
+## Development
+
+This project uses [`ruff`](https://docs.astral.sh/ruff/) for formatting and
+linting. It is declared as a dev dependency, so `uv sync` installs it.
+
+Check linting and formatting:
+```
+uv run ruff check .
+uv run ruff format --check .
+```
+
+Automatically fix lint issues and reformat the code:
+```
+uv run ruff check --fix .
+uv run ruff format .
+```
+
+The same checks run in CI on every push and pull request (see
+`.github/workflows/lint.yml`).
+
 ## How does it work?
 
 The tool will first check if directory listing is available. If it is, then it will just recursively download the .git directory (what you would do with `wget`).

@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-from contextlib import closing
 import argparse
 import multiprocessing
 import ntpath
@@ -11,13 +10,15 @@ import subprocess
 import sys
 import traceback
 import urllib.parse
-import urllib3
+from contextlib import closing
+
 import bs4
 import dulwich.index
 import dulwich.objects
 import dulwich.pack
 import requests
 import socks
+import urllib3
 from requests_pkcs12 import Pkcs12Adapter
 
 
@@ -30,7 +31,7 @@ def printf(fmt, *args, file=sys.stdout):
 
 
 def is_html(response):
-    """ Return True if the response is a HTML webpage """
+    """Return True if the response is a HTML webpage"""
     return (
         "Content-Type" in response.headers
         and "text/html" in response.headers["Content-Type"]
@@ -38,7 +39,7 @@ def is_html(response):
 
 
 def is_safe_path(path, directory):
-    """ Return True if writing attacker-controlled `path` stays in `directory`.
+    """Return True if writing attacker-controlled `path` stays in `directory`.
 
     Reject absolute paths and any `..` component. Backslashes are normalized to
     `/` first: on POSIX `..\\..\\x` is one filename, but it escapes on Windows.
@@ -61,7 +62,7 @@ def is_safe_path(path, directory):
 
 
 def get_indexed_files(response, directory):
-    """ Return all the files in the directory index webpage """
+    """Return all the files in the directory index webpage"""
     html = bs4.BeautifulSoup(response.text, "html.parser")
     files = []
 
@@ -83,9 +84,7 @@ def verify_response(response, any_status=False):
     if not any_status and response.status_code != 200:
         return (
             False,
-            "[-] %s/%s responded with status code {code}\n".format(
-                code=response.status_code
-            ),
+            f"[-] %s/%s responded with status code {response.status_code}\n",
         )
     elif (
         "Content-Length" in response.headers
@@ -102,7 +101,7 @@ def verify_response(response, any_status=False):
 
 
 def create_intermediate_dirs(path):
-    """ Create intermediate directories, if necessary """
+    """Create intermediate directories, if necessary"""
 
     dirname, basename = os.path.split(path)
 
@@ -114,7 +113,7 @@ def create_intermediate_dirs(path):
 
 
 def get_referenced_sha1(obj_file):
-    """ Return all the referenced SHA1 in the given object file """
+    """Return all the referenced SHA1 in the given object file"""
     objs = []
 
     if isinstance(obj_file, dulwich.objects.Commit):
@@ -139,7 +138,7 @@ def get_referenced_sha1(obj_file):
 
 
 class Worker(multiprocessing.Process):
-    """ Worker for process_tasks """
+    """Worker for process_tasks"""
 
     def __init__(self, pending_tasks, tasks_done, args):
         super().__init__()
@@ -166,9 +165,9 @@ class Worker(multiprocessing.Process):
                 traceback.print_exc()
                 result = []
 
-            assert isinstance(
-                result, list
-            ), "do_task() should return a list of tasks"
+            assert isinstance(result, list), (
+                "do_task() should return a list of tasks"
+            )
 
             self.tasks_done.put(result)
 
@@ -180,7 +179,7 @@ class Worker(multiprocessing.Process):
 
 
 def process_tasks(initial_tasks, worker, jobs, args=(), tasks_done=None):
-    """ Process tasks in parallel """
+    """Process tasks in parallel"""
 
     if not initial_tasks:
         return
@@ -229,18 +228,49 @@ def process_tasks(initial_tasks, worker, jobs, args=(), tasks_done=None):
 
 
 class DownloadWorker(Worker):
-    """ Download a list of files """
+    """Download a list of files"""
 
-    def init(self, url, directory, retry, timeout, http_headers, client_cert_p12=None, client_cert_p12_password=None, method="GET", any_status=False):
+    def init(
+        self,
+        url,
+        directory,
+        retry,
+        timeout,
+        http_headers,
+        client_cert_p12=None,
+        client_cert_p12_password=None,
+        method="GET",
+        any_status=False,
+    ):
         self.session = requests.Session()
         self.session.verify = False
         self.session.headers = http_headers
         if client_cert_p12:
-            self.session.mount(url, Pkcs12Adapter(pkcs12_filename=client_cert_p12, pkcs12_password=client_cert_p12_password))
+            self.session.mount(
+                url,
+                Pkcs12Adapter(
+                    pkcs12_filename=client_cert_p12,
+                    pkcs12_password=client_cert_p12_password,
+                ),
+            )
         else:
-            self.session.mount(url, requests.adapters.HTTPAdapter(max_retries=retry))
+            self.session.mount(
+                url, requests.adapters.HTTPAdapter(max_retries=retry)
+            )
 
-    def do_task(self, filepath, url, directory, retry, timeout, http_headers, client_cert_p12=None, client_cert_p12_password=None, method="GET", any_status=False):
+    def do_task(
+        self,
+        filepath,
+        url,
+        directory,
+        retry,
+        timeout,
+        http_headers,
+        client_cert_p12=None,
+        client_cert_p12_password=None,
+        method="GET",
+        any_status=False,
+    ):
         if os.path.isfile(os.path.join(directory, filepath)):
             printf("[-] Already downloaded %s/%s\n", url, filepath)
             return []
@@ -278,9 +308,21 @@ class DownloadWorker(Worker):
 
 
 class RecursiveDownloadWorker(DownloadWorker):
-    """ Download a directory recursively """
+    """Download a directory recursively"""
 
-    def do_task(self, filepath, url, directory, retry, timeout, http_headers, client_cert_p12=None, client_cert_p12_password=None, method="GET", any_status=False):
+    def do_task(
+        self,
+        filepath,
+        url,
+        directory,
+        retry,
+        timeout,
+        http_headers,
+        client_cert_p12=None,
+        client_cert_p12_password=None,
+        method="GET",
+        any_status=False,
+    ):
         if os.path.isfile(os.path.join(directory, filepath)):
             printf("[-] Already downloaded %s/%s\n", url, filepath)
             return []
@@ -333,11 +375,26 @@ class RecursiveDownloadWorker(DownloadWorker):
 
 
 class FindRefsWorker(DownloadWorker):
-    """ Find refs/ """
+    """Find refs/"""
 
-    def do_task(self, filepath, url, directory, retry, timeout, http_headers, client_cert_p12=None, client_cert_p12_password=None, method="GET", any_status=False):
+    def do_task(
+        self,
+        filepath,
+        url,
+        directory,
+        retry,
+        timeout,
+        http_headers,
+        client_cert_p12=None,
+        client_cert_p12_password=None,
+        method="GET",
+        any_status=False,
+    ):
         response = self.session.request(
-            method, "%s/%s" % (url, filepath), allow_redirects=False, timeout=timeout
+            method,
+            "%s/%s" % (url, filepath),
+            allow_redirects=False,
+            timeout=timeout,
         )
         printf(
             "[-] Fetching %s/%s [%d]\n", url, filepath, response.status_code
@@ -370,9 +427,21 @@ class FindRefsWorker(DownloadWorker):
 
 
 class FindObjectsWorker(DownloadWorker):
-    """ Find objects """
+    """Find objects"""
 
-    def do_task(self, obj, url, directory, retry, timeout, http_headers, client_cert_p12=None, client_cert_p12_password=None, method="GET", any_status=False):
+    def do_task(
+        self,
+        obj,
+        url,
+        directory,
+        retry,
+        timeout,
+        http_headers,
+        client_cert_p12=None,
+        client_cert_p12_password=None,
+        method="GET",
+        any_status=False,
+    ):
         filepath = ".git/objects/%s/%s" % (obj[:2], obj[2:])
 
         if os.path.isfile(os.path.join(directory, filepath)):
@@ -410,7 +479,7 @@ class FindObjectsWorker(DownloadWorker):
 
 
 def disable_unsafe_git_files(git_dir=".git"):
-    """ Neutralize attacker-controlled files that git would execute.
+    """Neutralize attacker-controlled files that git would execute.
 
     git-dumper downloads a .git directory from a server the operator does not
     control, so every byte in it is attacker-chosen. Several git config keys
@@ -433,7 +502,7 @@ def disable_unsafe_git_files(git_dir=".git"):
     config_paths = []
     hook_paths = []
 
-    for dirpath, dirnames, filenames in os.walk(git_dir):
+    for dirpath, _, filenames in os.walk(git_dir):
         in_hooks_dir = os.path.basename(dirpath) == "hooks"
         for filename in filenames:
             if filename == "config":
@@ -468,7 +537,7 @@ def disable_unsafe_git_files(git_dir=".git"):
 
 
 def index_escapes_output_dir(directory):
-    """ Return the list of .git/index paths that would escape the output dir.
+    """Return the list of .git/index paths that would escape the output dir.
 
     git-dumper downloads .git/index verbatim from an untrusted server and then
     runs `git checkout .`, which writes each tracked blob to the path the index
@@ -524,7 +593,7 @@ def index_escapes_output_dir(directory):
 
 
 def checkout_is_safe(directory):
-    """ Decide whether `git checkout .` can be run against the dumped index.
+    """Decide whether `git checkout .` can be run against the dumped index.
 
     If the downloaded index names paths that escape the output directory, rename
     it to .git/index.disabled (so a later manual checkout can't fire it either)
@@ -550,8 +619,20 @@ def checkout_is_safe(directory):
     return False
 
 
-def fetch_git(url, directory, jobs, retry, timeout, http_headers, branches=None, client_cert_p12=None, client_cert_p12_password=None, method="GET", any_status=False):
-    """ Dump a git repository into the output directory """
+def fetch_git(
+    url,
+    directory,
+    jobs,
+    retry,
+    timeout,
+    http_headers,
+    branches=None,
+    client_cert_p12=None,
+    client_cert_p12_password=None,
+    method="GET",
+    any_status=False,
+):
+    """Dump a git repository into the output directory"""
 
     assert os.path.isdir(directory), "%s is not a directory" % directory
     assert jobs >= 1, "invalid number of jobs"
@@ -562,7 +643,13 @@ def fetch_git(url, directory, jobs, retry, timeout, http_headers, branches=None,
     session.verify = False
     session.headers = http_headers
     if client_cert_p12:
-        session.mount(url, Pkcs12Adapter(pkcs12_filename=client_cert_p12, pkcs12_password=client_cert_p12_password))
+        session.mount(
+            url,
+            Pkcs12Adapter(
+                pkcs12_filename=client_cert_p12,
+                pkcs12_password=client_cert_p12_password,
+            ),
+        )
     else:
         session.mount(url, requests.adapters.HTTPAdapter(max_retries=retry))
     if os.listdir(directory):
@@ -584,7 +671,7 @@ def fetch_git(url, directory, jobs, retry, timeout, http_headers, branches=None,
             method,
             "%s/.git/HEAD" % url,
             timeout=timeout,
-            allow_redirects=False
+            allow_redirects=False,
         )
     except Exception as e:
         printf("\nerror: Unable to connect to %s. Error: %s\n", url, e)
@@ -609,13 +696,14 @@ def fetch_git(url, directory, jobs, retry, timeout, http_headers, branches=None,
     configured_proxy = socks.getdefaultproxy()
     if configured_proxy is not None:
         proxy_types = ["http", "socks4h", "socks5h"]
-        environment["ALL_PROXY"] = f"http.proxy={proxy_types[configured_proxy[0]]}://{configured_proxy[1]}:{configured_proxy[2]}"
+        environment["ALL_PROXY"] = (
+            f"http.proxy={proxy_types[configured_proxy[0]]}://{configured_proxy[1]}:{configured_proxy[2]}"
+        )
 
     # check for directory listing
     printf("[-] Testing %s/.git/ ", url)
     response = session.request(method, "%s/.git/" % url, allow_redirects=False)
     printf("[%d]\n", response.status_code)
-
 
     if (
         (response.status_code == 200 or any_status)
@@ -627,7 +715,17 @@ def fetch_git(url, directory, jobs, retry, timeout, http_headers, branches=None,
             [".git/", ".gitignore"],
             RecursiveDownloadWorker,
             jobs,
-            args=(url, directory, retry, timeout, http_headers, client_cert_p12, client_cert_p12_password, method, any_status),
+            args=(
+                url,
+                directory,
+                retry,
+                timeout,
+                http_headers,
+                client_cert_p12,
+                client_cert_p12_password,
+                method,
+                any_status,
+            ),
         )
 
         os.chdir(directory)
@@ -668,7 +766,17 @@ def fetch_git(url, directory, jobs, retry, timeout, http_headers, branches=None,
         tasks,
         DownloadWorker,
         jobs,
-        args=(url, directory, retry, timeout, http_headers, client_cert_p12, client_cert_p12_password, method, any_status),
+        args=(
+            url,
+            directory,
+            retry,
+            timeout,
+            http_headers,
+            client_cert_p12,
+            client_cert_p12_password,
+            method,
+            any_status,
+        ),
     )
 
     # find refs
@@ -714,13 +822,13 @@ def fetch_git(url, directory, jobs, retry, timeout, http_headers, branches=None,
         ".git/refs/wip/index/refs/heads/master",
         ".git/refs/wip/index/refs/heads/staging",
         ".git/refs/wip/index/refs/heads/production",
-        ".git/refs/wip/index/refs/heads/development"
+        ".git/refs/wip/index/refs/heads/development",
     ]
 
     # include user-specified branches
     if branches:
         for branch in branches:
-            if not re.match(r'^[A-Za-z0-9\-\._]+$', branch):
+            if not re.match(r"^[A-Za-z0-9\-\._]+$", branch):
                 printf("Warning: ignoring invalid branch name '%s'\n", branch)
                 continue
             tasks.extend(
@@ -738,7 +846,17 @@ def fetch_git(url, directory, jobs, retry, timeout, http_headers, branches=None,
         tasks,
         FindRefsWorker,
         jobs,
-        args=(url, directory, retry, timeout, http_headers, client_cert_p12, client_cert_p12_password, method, any_status),
+        args=(
+            url,
+            directory,
+            retry,
+            timeout,
+            http_headers,
+            client_cert_p12,
+            client_cert_p12_password,
+            method,
+            any_status,
+        ),
     )
 
     # find packs
@@ -750,7 +868,7 @@ def fetch_git(url, directory, jobs, retry, timeout, http_headers, branches=None,
         directory, ".git", "objects", "info", "packs"
     )
     if os.path.exists(info_packs_path):
-        with open(info_packs_path, "r") as f:
+        with open(info_packs_path) as f:
             info_packs = f.read()
 
         for sha1 in re.findall(r"pack-([a-f0-9]{40})\.pack", info_packs):
@@ -761,7 +879,17 @@ def fetch_git(url, directory, jobs, retry, timeout, http_headers, branches=None,
         tasks,
         DownloadWorker,
         jobs,
-        args=(url, directory, retry, timeout, http_headers, client_cert_p12, client_cert_p12_password, method, any_status),
+        args=(
+            url,
+            directory,
+            retry,
+            timeout,
+            http_headers,
+            client_cert_p12,
+            client_cert_p12_password,
+            method,
+            any_status,
+        ),
     )
 
     # find objects
@@ -791,7 +919,7 @@ def fetch_git(url, directory, jobs, retry, timeout, http_headers, branches=None,
         if not os.path.exists(filepath):
             continue
 
-        with open(filepath, "r") as f:
+        with open(filepath) as f:
             content = f.read()
 
         for obj in re.findall(r"(^|\s)([a-f0-9]{40})($|\s)", content):
@@ -827,8 +955,14 @@ def fetch_git(url, directory, jobs, retry, timeout, http_headers, branches=None,
                 # A corrupt pack/idx (e.g. an error page saved via --any-status)
                 # must not abort the dump; skip it and continue.
                 try:
-                    pack_data = dulwich.pack.PackData(pack_data_path, object_format=dulwich.object_format.DEFAULT_OBJECT_FORMAT)
-                    pack_idx = dulwich.pack.load_pack_index(pack_idx_path, object_format=dulwich.object_format.DEFAULT_OBJECT_FORMAT)
+                    pack_data = dulwich.pack.PackData(
+                        pack_data_path,
+                        object_format=dulwich.object_format.DEFAULT_OBJECT_FORMAT,
+                    )
+                    pack_idx = dulwich.pack.load_pack_index(
+                        pack_idx_path,
+                        object_format=dulwich.object_format.DEFAULT_OBJECT_FORMAT,
+                    )
                     pack = dulwich.pack.Pack.from_objects(pack_data, pack_idx)
 
                     for obj_file in pack.iterobjects():
@@ -848,7 +982,17 @@ def fetch_git(url, directory, jobs, retry, timeout, http_headers, branches=None,
         objs,
         FindObjectsWorker,
         jobs,
-        args=(url, directory, retry, timeout, http_headers, client_cert_p12, client_cert_p12_password, method, any_status),
+        args=(
+            url,
+            directory,
+            retry,
+            timeout,
+            http_headers,
+            client_cert_p12,
+            client_cert_p12_password,
+            method,
+            any_status,
+        ),
         tasks_done=packed_objs,
     )
 
@@ -864,7 +1008,7 @@ def fetch_git(url, directory, jobs, retry, timeout, http_headers, branches=None,
     subprocess.call(
         ["git", "checkout", "."],
         stderr=open(os.devnull, "wb"),
-        env=environment
+        env=environment,
     )
 
     return 0
@@ -891,8 +1035,13 @@ def main():
         help="accept any HTTP status code as long as the body is non-empty "
         "and not HTML (e.g. targets that return 500 but still serve content)",
     )
-    parser.add_argument("--client-cert-p12", help="client certificate in PKCS#12")
-    parser.add_argument("--client-cert-p12-password", help="password for the client certificate")
+    parser.add_argument(
+        "--client-cert-p12", help="client certificate in PKCS#12"
+    )
+    parser.add_argument(
+        "--client-cert-p12-password",
+        help="password for the client certificate",
+    )
     parser.add_argument(
         "-j",
         "--jobs",

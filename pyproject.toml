@@ -32,3 +32,25 @@ build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
 py-modules = ["git_dumper"]
+
+[dependency-groups]
+dev = [
+    "ruff>=0.17.7",
+]
+
+[tool.ruff]
+line-length = 79
+target-version = "py38"
+
+[tool.ruff.lint]
+# pycodestyle errors (E), pyflakes (F), isort (I), pyupgrade (UP),
+# flake8-bugbear (B) and flake8-comprehensions (C4).
+select = ["E", "F", "I", "UP", "B", "C4"]
+ignore = [
+    # The formatter owns line length; it won't split long string literals,
+    # so linting E501 on top only produces noise we cannot fix cleanly.
+    "E501",
+    # git-dumper formats messages with `%` on purpose, routed through the
+    # printf() helper that treats the format string as data.
+    "UP031",
+]

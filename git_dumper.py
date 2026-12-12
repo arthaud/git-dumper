@@ -2,6 +2,7 @@
 from contextlib import closing
 import argparse
 import multiprocessing
+import ntpath
 import os
 import os.path
 import re
@@ -36,21 +37,30 @@ def is_html(response):
     )
 
 
-def is_safe_path(path):
-    """ Prevent directory traversal attacks """
-    if path.startswith("/"):
+def is_safe_path(path, directory):
+    """ Return True if writing attacker-controlled `path` stays in `directory`.
+
+    Reject absolute paths and any `..` component. Backslashes are normalized to
+    `/` first: on POSIX `..\\..\\x` is one filename, but it escapes on Windows.
+    """
+    normalized = path.replace("\\", "/")
+
+    if ntpath.isabs(path) or normalized.startswith("/"):
         return False
 
-    safe_path = os.path.expanduser("~")
-    return (
-        os.path.commonpath(
-            (os.path.realpath(os.path.join(safe_path, path)), safe_path)
-        )
-        == safe_path
-    )
+    if ".." in normalized.split("/"):
+        return False
+
+    root = os.path.realpath(directory)
+    target = os.path.realpath(os.path.join(root, *normalized.split("/")))
+    try:
+        return os.path.commonpath((target, root)) == root
+    except ValueError:
+        # Mixed path kinds (e.g. different drives on Windows): not under root.
+        return False
 
 
-def get_indexed_files(response):
+def get_indexed_files(response, directory):
     """ Return all the files in the directory index webpage """
     html = bs4.BeautifulSoup(response.text, "html.parser")
     files = []
@@ -60,7 +70,7 @@ def get_indexed_files(response):
 
         if (
             url.path
-            and is_safe_path(url.path)
+            and is_safe_path(url.path, directory)
             and not url.scheme
             and not url.netloc
         ):
@@ -303,7 +313,7 @@ class RecursiveDownloadWorker(DownloadWorker):
 
                 return [
                     filepath + filename
-                    for filename in get_indexed_files(response)
+                    for filename in get_indexed_files(response, directory)
                 ]
             else:  # file
                 valid, error_message = verify_response(response, any_status)
@@ -352,7 +362,7 @@ class FindRefsWorker(DownloadWorker):
             r"(refs(/[a-zA-Z0-9\-\.\_\*]+)+)", response.text
         ):
             ref = ref[0]
-            if not ref.endswith("*") and is_safe_path(ref):
+            if not ref.endswith("*") and is_safe_path(ref, directory):
                 tasks.append(".git/%s" % ref)
                 tasks.append(".git/logs/%s" % ref)
 
@@ -610,7 +620,7 @@ def fetch_git(url, directory, jobs, retry, timeout, http_headers, branches=None,
     if (
         (response.status_code == 200 or any_status)
         and is_html(response)
-        and "HEAD" in get_indexed_files(response)
+        and "HEAD" in get_indexed_files(response, directory)
     ):
         printf("[-] Fetching .git recursively\n")
         process_tasks(

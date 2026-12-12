@@ -14,6 +14,7 @@ import traceback
 import urllib.parse
 from collections.abc import Iterable
 from contextlib import closing
+from dataclasses import dataclass
 from typing import Any, TextIO
 
 import bs4
@@ -151,6 +152,21 @@ def get_referenced_sha1(obj_file: dulwich.objects.ShaFile) -> list[str]:
     return objs
 
 
+@dataclass(frozen=True)
+class WorkerArgs:
+    """Immutable configuration shared by every worker in a run."""
+
+    url: str
+    directory: str
+    retry: int
+    timeout: int
+    http_headers: dict[str, str]
+    client_cert_p12: str | None = None
+    client_cert_p12_password: str | None = None
+    method: str = "GET"
+    any_status: bool = False
+
+
 class Worker(multiprocessing.Process):
     """Worker for process_tasks"""
 
@@ -158,7 +174,7 @@ class Worker(multiprocessing.Process):
         self,
         pending_tasks: multiprocessing.Queue[Any],
         tasks_done: multiprocessing.Queue[Any],
-        args: tuple[Any, ...],
+        args: WorkerArgs,
     ) -> None:
         super().__init__()
         self.daemon = True
@@ -168,7 +184,7 @@ class Worker(multiprocessing.Process):
 
     def run(self) -> None:
         # initialize process
-        self.init(*self.args)
+        self.init(self.args)
 
         # fetch and do tasks
         while True:
@@ -178,7 +194,7 @@ class Worker(multiprocessing.Process):
                 return
 
             try:
-                result = self.do_task(task, *self.args)
+                result = self.do_task(task, self.args)
             except Exception:
                 printf("Task %s raised exception:\n", task, file=sys.stderr)
                 traceback.print_exc()
@@ -190,34 +206,10 @@ class Worker(multiprocessing.Process):
 
             self.tasks_done.put(result)
 
-    def init(
-        self,
-        url: str,
-        directory: str,
-        retry: int,
-        timeout: int,
-        http_headers: dict[str, str],
-        client_cert_p12: str | None = None,
-        client_cert_p12_password: str | None = None,
-        method: str = "GET",
-        any_status: bool = False,
-    ) -> None:
+    def init(self, args: WorkerArgs) -> None:
         raise NotImplementedError
 
-    def do_task(
-        self,
-        task: str,
-        /,
-        url: str,
-        directory: str,
-        retry: int,
-        timeout: int,
-        http_headers: dict[str, str],
-        client_cert_p12: str | None = None,
-        client_cert_p12_password: str | None = None,
-        method: str = "GET",
-        any_status: bool = False,
-    ) -> list[str]:
+    def do_task(self, task: str, /, args: WorkerArgs) -> list[str]:
         raise NotImplementedError
 
 
@@ -225,7 +217,7 @@ def process_tasks(
     initial_tasks: Iterable[str],
     worker: type[Worker],
     jobs: int,
-    args: tuple[Any, ...] = (),
+    args: WorkerArgs,
     tasks_done: set[str] | None = None,
 ) -> None:
     """Process tasks in parallel"""
@@ -279,74 +271,51 @@ def process_tasks(
 class DownloadWorker(Worker):
     """Download a list of files"""
 
-    def init(
-        self,
-        url: str,
-        directory: str,
-        retry: int,
-        timeout: int,
-        http_headers: dict[str, str],
-        client_cert_p12: str | None = None,
-        client_cert_p12_password: str | None = None,
-        method: str = "GET",
-        any_status: bool = False,
-    ) -> None:
+    def init(self, args: WorkerArgs) -> None:
         self.session = requests.Session()
         self.session.verify = False
-        self.session.headers = CaseInsensitiveDict(http_headers)
-        if client_cert_p12:
+        self.session.headers = CaseInsensitiveDict(args.http_headers)
+        if args.client_cert_p12:
             self.session.mount(
-                url,
+                args.url,
                 Pkcs12Adapter(
-                    pkcs12_filename=client_cert_p12,
-                    pkcs12_password=client_cert_p12_password,
+                    pkcs12_filename=args.client_cert_p12,
+                    pkcs12_password=args.client_cert_p12_password,
                 ),
             )
         else:
             self.session.mount(
-                url, requests.adapters.HTTPAdapter(max_retries=retry)
+                args.url,
+                requests.adapters.HTTPAdapter(max_retries=args.retry),
             )
 
-    def do_task(
-        self,
-        filepath: str,
-        /,
-        url: str,
-        directory: str,
-        retry: int,
-        timeout: int,
-        http_headers: dict[str, str],
-        client_cert_p12: str | None = None,
-        client_cert_p12_password: str | None = None,
-        method: str = "GET",
-        any_status: bool = False,
-    ) -> list[str]:
-        if os.path.isfile(os.path.join(directory, filepath)):
-            printf("[-] Already downloaded %s/%s\n", url, filepath)
+    def do_task(self, filepath: str, /, args: WorkerArgs) -> list[str]:
+        if os.path.isfile(os.path.join(args.directory, filepath)):
+            printf("[-] Already downloaded %s/%s\n", args.url, filepath)
             return []
 
         with closing(
             self.session.request(
-                method,
-                "%s/%s" % (url, filepath),
+                args.method,
+                "%s/%s" % (args.url, filepath),
                 allow_redirects=False,
                 stream=True,
-                timeout=timeout,
+                timeout=args.timeout,
             )
         ) as response:
             printf(
                 "[-] Fetching %s/%s [%d]\n",
-                url,
+                args.url,
                 filepath,
                 response.status_code,
             )
 
-            valid, error_message = verify_response(response, any_status)
+            valid, error_message = verify_response(response, args.any_status)
             if not valid:
-                printf(error_message, url, filepath, file=sys.stderr)
+                printf(error_message, args.url, filepath, file=sys.stderr)
                 return []
 
-            abspath = os.path.abspath(os.path.join(directory, filepath))
+            abspath = os.path.abspath(os.path.join(args.directory, filepath))
             create_intermediate_dirs(abspath)
 
             # write file
@@ -360,36 +329,23 @@ class DownloadWorker(Worker):
 class RecursiveDownloadWorker(DownloadWorker):
     """Download a directory recursively"""
 
-    def do_task(
-        self,
-        filepath: str,
-        /,
-        url: str,
-        directory: str,
-        retry: int,
-        timeout: int,
-        http_headers: dict[str, str],
-        client_cert_p12: str | None = None,
-        client_cert_p12_password: str | None = None,
-        method: str = "GET",
-        any_status: bool = False,
-    ) -> list[str]:
-        if os.path.isfile(os.path.join(directory, filepath)):
-            printf("[-] Already downloaded %s/%s\n", url, filepath)
+    def do_task(self, filepath: str, /, args: WorkerArgs) -> list[str]:
+        if os.path.isfile(os.path.join(args.directory, filepath)):
+            printf("[-] Already downloaded %s/%s\n", args.url, filepath)
             return []
 
         with closing(
             self.session.request(
-                method,
-                "%s/%s" % (url, filepath),
+                args.method,
+                "%s/%s" % (args.url, filepath),
                 allow_redirects=False,
                 stream=True,
-                timeout=timeout,
+                timeout=args.timeout,
             )
         ) as response:
             printf(
                 "[-] Fetching %s/%s [%d]\n",
-                url,
+                args.url,
                 filepath,
                 response.status_code,
             )
@@ -406,15 +362,19 @@ class RecursiveDownloadWorker(DownloadWorker):
 
                 return [
                     filepath + filename
-                    for filename in get_indexed_files(response, directory)
+                    for filename in get_indexed_files(response, args.directory)
                 ]
             else:  # file
-                valid, error_message = verify_response(response, any_status)
+                valid, error_message = verify_response(
+                    response, args.any_status
+                )
                 if not valid:
-                    printf(error_message, url, filepath, file=sys.stderr)
+                    printf(error_message, args.url, filepath, file=sys.stderr)
                     return []
 
-                abspath = os.path.abspath(os.path.join(directory, filepath))
+                abspath = os.path.abspath(
+                    os.path.join(args.directory, filepath)
+                )
                 create_intermediate_dirs(abspath)
 
                 # write file
@@ -428,36 +388,26 @@ class RecursiveDownloadWorker(DownloadWorker):
 class FindRefsWorker(DownloadWorker):
     """Find refs/"""
 
-    def do_task(
-        self,
-        filepath: str,
-        /,
-        url: str,
-        directory: str,
-        retry: int,
-        timeout: int,
-        http_headers: dict[str, str],
-        client_cert_p12: str | None = None,
-        client_cert_p12_password: str | None = None,
-        method: str = "GET",
-        any_status: bool = False,
-    ) -> list[str]:
+    def do_task(self, filepath: str, /, args: WorkerArgs) -> list[str]:
         response = self.session.request(
-            method,
-            "%s/%s" % (url, filepath),
+            args.method,
+            "%s/%s" % (args.url, filepath),
             allow_redirects=False,
-            timeout=timeout,
+            timeout=args.timeout,
         )
         printf(
-            "[-] Fetching %s/%s [%d]\n", url, filepath, response.status_code
+            "[-] Fetching %s/%s [%d]\n",
+            args.url,
+            filepath,
+            response.status_code,
         )
 
-        valid, error_message = verify_response(response, any_status)
+        valid, error_message = verify_response(response, args.any_status)
         if not valid:
-            printf(error_message, url, filepath, file=sys.stderr)
+            printf(error_message, args.url, filepath, file=sys.stderr)
             return []
 
-        abspath = os.path.abspath(os.path.join(directory, filepath))
+        abspath = os.path.abspath(os.path.join(args.directory, filepath))
         create_intermediate_dirs(abspath)
 
         # write file
@@ -471,7 +421,7 @@ class FindRefsWorker(DownloadWorker):
             r"(refs(/[a-zA-Z0-9\-\.\_\*]+)+)", response.text
         ):
             ref = ref_match[0]
-            if not ref.endswith("*") and is_safe_path(ref, directory):
+            if not ref.endswith("*") and is_safe_path(ref, args.directory):
                 tasks.append(".git/%s" % ref)
                 tasks.append(".git/logs/%s" % ref)
 
@@ -481,51 +431,38 @@ class FindRefsWorker(DownloadWorker):
 class FindObjectsWorker(DownloadWorker):
     """Find objects"""
 
-    def do_task(
-        self,
-        obj: str,
-        /,
-        url: str,
-        directory: str,
-        retry: int,
-        timeout: int,
-        http_headers: dict[str, str],
-        client_cert_p12: str | None = None,
-        client_cert_p12_password: str | None = None,
-        method: str = "GET",
-        any_status: bool = False,
-    ) -> list[str]:
+    def do_task(self, obj: str, /, args: WorkerArgs) -> list[str]:
         filepath = ".git/objects/%s/%s" % (obj[:2], obj[2:])
 
-        if os.path.isfile(os.path.join(directory, filepath)):
-            printf("[-] Already downloaded %s/%s\n", url, filepath)
+        if os.path.isfile(os.path.join(args.directory, filepath)):
+            printf("[-] Already downloaded %s/%s\n", args.url, filepath)
         else:
             response = self.session.request(
-                method,
-                "%s/%s" % (url, filepath),
+                args.method,
+                "%s/%s" % (args.url, filepath),
                 allow_redirects=False,
-                timeout=timeout,
+                timeout=args.timeout,
             )
             printf(
                 "[-] Fetching %s/%s [%d]\n",
-                url,
+                args.url,
                 filepath,
                 response.status_code,
             )
 
-            valid, error_message = verify_response(response, any_status)
+            valid, error_message = verify_response(response, args.any_status)
             if not valid:
-                printf(error_message, url, filepath, file=sys.stderr)
+                printf(error_message, args.url, filepath, file=sys.stderr)
                 return []
 
-            abspath = os.path.abspath(os.path.join(directory, filepath))
+            abspath = os.path.abspath(os.path.join(args.directory, filepath))
             create_intermediate_dirs(abspath)
 
             # write file
             with open(abspath, "wb") as f:
                 f.write(response.content)
 
-        abspath = os.path.abspath(os.path.join(directory, filepath))
+        abspath = os.path.abspath(os.path.join(args.directory, filepath))
         # parse object file to find other objects
         obj_file = dulwich.objects.ShaFile.from_path(abspath)
         return get_referenced_sha1(obj_file)
@@ -771,7 +708,7 @@ def fetch_git(
             [".git/", ".gitignore"],
             RecursiveDownloadWorker,
             jobs,
-            args=(
+            args=WorkerArgs(
                 url,
                 directory,
                 retry,
@@ -822,7 +759,7 @@ def fetch_git(
         tasks,
         DownloadWorker,
         jobs,
-        args=(
+        args=WorkerArgs(
             url,
             directory,
             retry,
@@ -902,7 +839,7 @@ def fetch_git(
         tasks,
         FindRefsWorker,
         jobs,
-        args=(
+        args=WorkerArgs(
             url,
             directory,
             retry,
@@ -935,7 +872,7 @@ def fetch_git(
         tasks,
         DownloadWorker,
         jobs,
-        args=(
+        args=WorkerArgs(
             url,
             directory,
             retry,
@@ -1037,7 +974,7 @@ def fetch_git(
         objs,
         FindObjectsWorker,
         jobs,
-        args=(
+        args=WorkerArgs(
             url,
             directory,
             retry,

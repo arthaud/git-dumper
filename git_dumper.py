@@ -147,6 +147,30 @@ class WorkerArgs:
     any_status: bool = False
 
 
+@dataclass
+class RequestBudget:
+    """Caps the total number of requests issued over a whole run.
+
+    A malicious server can return directory listings or git objects that
+    reference ever more paths/SHA1s, so the task queue never drains. This
+    bounds the total work: once the limit is reached, no new task is admitted
+    and `exhausted` records that the dump was cut short. A limit <= 0 means
+    unlimited.
+    """
+
+    limit: int
+    used: int = 0
+    exhausted: bool = False
+
+    def admit(self) -> bool:
+        """Reserve one request, or return False if the budget is spent."""
+        if self.limit > 0 and self.used >= self.limit:
+            self.exhausted = True
+            return False
+        self.used += 1
+        return True
+
+
 class Worker(multiprocessing.Process):
     """Worker for process_tasks"""
 
@@ -198,6 +222,7 @@ def process_tasks(
     worker: type[Worker],
     jobs: int,
     args: WorkerArgs,
+    budget: RequestBudget,
     tasks_done: set[str] | None = None,
 ) -> None:
     """Process tasks in parallel"""
@@ -215,6 +240,8 @@ def process_tasks(
         assert task is not None
 
         if task not in tasks_seen:
+            if not budget.admit():
+                break
             pending_tasks.put(task)
             num_pending_tasks += 1
             tasks_seen.add(task)
@@ -235,6 +262,10 @@ def process_tasks(
             assert task is not None
 
             if task not in tasks_seen:
+                # Keep draining already-queued work even once the budget is
+                # spent; just stop admitting anything new.
+                if not budget.admit():
+                    continue
                 pending_tasks.put(task)
                 num_pending_tasks += 1
                 tasks_seen.add(task)
@@ -575,6 +606,20 @@ def checkout_is_safe(directory: Path) -> bool:
     return False
 
 
+def warn_if_budget_exhausted(budget: RequestBudget) -> None:
+    """Warn that the dump was cut short by the request budget, if it was."""
+    if not budget.exhausted:
+        return
+
+    printf(
+        f"\nWarning: stopped after reaching the request budget of "
+        f"{budget.limit} requests, so the dump is likely incomplete. "
+        f"Re-run with a larger '--budget N' (or '--budget 0' for no limit) "
+        f"to fetch the rest.\n",
+        file=sys.stderr,
+    )
+
+
 def fetch_git(
     url: str,
     directory: Path,
@@ -587,6 +632,7 @@ def fetch_git(
     client_cert_p12_password: str | None = None,
     method: str = "GET",
     any_status: bool = False,
+    max_requests: int = 10000,
 ) -> int:
     """Dump a git repository into the output directory"""
 
@@ -594,6 +640,8 @@ def fetch_git(
     assert jobs >= 1, "invalid number of jobs"
     assert retry >= 1, "invalid number of retries"
     assert timeout >= 1, "invalid timeout"
+
+    budget = RequestBudget(max_requests)
 
     session = requests.Session()
     session.verify = False
@@ -685,6 +733,7 @@ def fetch_git(
             RecursiveDownloadWorker,
             jobs,
             args=worker_args,
+            budget=budget,
         )
 
         os.chdir(directory)
@@ -695,6 +744,7 @@ def fetch_git(
         if not checkout_is_safe(Path(".")):
             return 1
 
+        warn_if_budget_exhausted(budget)
         printf("[-] Running git checkout .\n")
         subprocess.check_call(["git", "checkout", "."], env=environment)
         return 0
@@ -721,7 +771,7 @@ def fetch_git(
         ".git/info/exclude",
         ".git/objects/info/packs",
     ]
-    process_tasks(tasks, DownloadWorker, jobs, args=worker_args)
+    process_tasks(tasks, DownloadWorker, jobs, args=worker_args, budget=budget)
 
     # find refs
     printf("[-] Finding refs/\n")
@@ -786,7 +836,7 @@ def fetch_git(
                 ]
             )
 
-    process_tasks(tasks, FindRefsWorker, jobs, args=worker_args)
+    process_tasks(tasks, FindRefsWorker, jobs, args=worker_args, budget=budget)
 
     # find packs
     printf("[-] Finding packs\n")
@@ -801,7 +851,7 @@ def fetch_git(
             tasks.append(f".git/objects/pack/pack-{sha1}.idx")
             tasks.append(f".git/objects/pack/pack-{sha1}.pack")
 
-    process_tasks(tasks, DownloadWorker, jobs, args=worker_args)
+    process_tasks(tasks, DownloadWorker, jobs, args=worker_args, budget=budget)
 
     # find objects
     printf("[-] Finding objects\n")
@@ -882,6 +932,7 @@ def fetch_git(
         FindObjectsWorker,
         jobs,
         args=worker_args,
+        budget=budget,
         tasks_done=packed_objs,
     )
 
@@ -892,6 +943,7 @@ def fetch_git(
     if not checkout_is_safe(Path(".")):
         return 1
 
+    warn_if_budget_exhausted(budget)
     printf("[-] Running git checkout .\n")
     # ignore errors
     subprocess.call(
@@ -951,6 +1003,14 @@ def main() -> None:
         type=int,
         default=3,
         help="maximum time in seconds before giving up",
+    )
+    parser.add_argument(
+        "--budget",
+        type=int,
+        default=10000,
+        help="maximum number of requests before stopping, to bound a "
+        "malicious server that keeps advertising new files (default 10000; "
+        "use 0 for no limit)",
     )
     parser.add_argument(
         "-u",
@@ -1062,6 +1122,7 @@ def main() -> None:
             args.client_cert_p12_password,
             args.method,
             args.any_status,
+            args.budget,
         )
     )
 

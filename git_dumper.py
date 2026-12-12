@@ -15,6 +15,7 @@ import urllib.parse
 from collections.abc import Iterable
 from contextlib import closing
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, TextIO
 
 import bs4
@@ -43,7 +44,7 @@ def is_html(response: requests.Response) -> bool:
     )
 
 
-def is_safe_path(path: str, directory: str) -> bool:
+def is_safe_path(path: str, directory: Path) -> bool:
     """Return True if writing attacker-controlled `path` stays in `directory`.
 
     Reject absolute paths and any `..` component. Backslashes are normalized to
@@ -57,17 +58,13 @@ def is_safe_path(path: str, directory: str) -> bool:
     if ".." in normalized.split("/"):
         return False
 
-    root = os.path.realpath(directory)
-    target = os.path.realpath(os.path.join(root, *normalized.split("/")))
-    try:
-        return os.path.commonpath((target, root)) == root
-    except ValueError:
-        # Mixed path kinds (e.g. different drives on Windows): not under root.
-        return False
+    root = directory.resolve()
+    target = root.joinpath(*normalized.split("/")).resolve()
+    return target.is_relative_to(root)
 
 
 def get_indexed_files(
-    response: requests.Response, directory: str
+    response: requests.Response, directory: Path
 ) -> list[str]:
     """Return all the files in the directory index webpage"""
     html = bs4.BeautifulSoup(response.text, "html.parser")
@@ -111,16 +108,9 @@ def verify_response(
         return None
 
 
-def create_intermediate_dirs(path: str) -> None:
-    """Create intermediate directories, if necessary"""
-
-    dirname, basename = os.path.split(path)
-
-    if dirname and not os.path.exists(dirname):
-        try:
-            os.makedirs(dirname)
-        except FileExistsError:
-            pass  # race condition
+def create_intermediate_dirs(path: Path) -> None:
+    """Create the parent directories of `path`, if necessary"""
+    path.parent.mkdir(parents=True, exist_ok=True)
 
 
 def get_referenced_sha1(obj_file: dulwich.objects.ShaFile) -> list[str]:
@@ -153,7 +143,7 @@ class WorkerArgs:
     """Immutable configuration shared by every worker in a run."""
 
     url: str
-    directory: str
+    directory: Path
     retry: int
     timeout: int
     http_headers: dict[str, str]
@@ -286,7 +276,8 @@ class DownloadWorker(Worker):
             )
 
     def do_task(self, filepath: str, /, args: WorkerArgs) -> list[str]:
-        if os.path.isfile(os.path.join(args.directory, filepath)):
+        target = args.directory / filepath
+        if target.is_file():
             printf(f"[-] Already downloaded {args.url}/{filepath}\n")
             return []
 
@@ -312,11 +303,10 @@ class DownloadWorker(Worker):
                 )
                 return []
 
-            abspath = os.path.abspath(os.path.join(args.directory, filepath))
-            create_intermediate_dirs(abspath)
+            create_intermediate_dirs(target)
 
             # write file
-            with open(abspath, "wb") as f:
+            with target.open("wb") as f:
                 for chunk in response.iter_content(4096):
                     f.write(chunk)
 
@@ -327,7 +317,8 @@ class RecursiveDownloadWorker(DownloadWorker):
     """Download a directory recursively"""
 
     def do_task(self, filepath: str, /, args: WorkerArgs) -> list[str]:
-        if os.path.isfile(os.path.join(args.directory, filepath)):
+        target = args.directory / filepath
+        if target.is_file():
             printf(f"[-] Already downloaded {args.url}/{filepath}\n")
             return []
 
@@ -368,13 +359,10 @@ class RecursiveDownloadWorker(DownloadWorker):
                     )
                     return []
 
-                abspath = os.path.abspath(
-                    os.path.join(args.directory, filepath)
-                )
-                create_intermediate_dirs(abspath)
+                create_intermediate_dirs(target)
 
                 # write file
-                with open(abspath, "wb") as f:
+                with target.open("wb") as f:
                     for chunk in response.iter_content(4096):
                         f.write(chunk)
 
@@ -403,11 +391,11 @@ class FindRefsWorker(DownloadWorker):
             )
             return []
 
-        abspath = os.path.abspath(os.path.join(args.directory, filepath))
-        create_intermediate_dirs(abspath)
+        target = args.directory / filepath
+        create_intermediate_dirs(target)
 
         # write file
-        with open(abspath, "w") as f:
+        with target.open("w") as f:
             f.write(response.text)
 
         # find refs
@@ -429,8 +417,9 @@ class FindObjectsWorker(DownloadWorker):
 
     def do_task(self, obj: str, /, args: WorkerArgs) -> list[str]:
         filepath = f".git/objects/{obj[:2]}/{obj[2:]}"
+        target = args.directory / filepath
 
-        if os.path.isfile(os.path.join(args.directory, filepath)):
+        if target.is_file():
             printf(f"[-] Already downloaded {args.url}/{filepath}\n")
         else:
             response = self.session.request(
@@ -452,20 +441,18 @@ class FindObjectsWorker(DownloadWorker):
                 )
                 return []
 
-            abspath = os.path.abspath(os.path.join(args.directory, filepath))
-            create_intermediate_dirs(abspath)
+            create_intermediate_dirs(target)
 
             # write file
-            with open(abspath, "wb") as f:
+            with target.open("wb") as f:
                 f.write(response.content)
 
-        abspath = os.path.abspath(os.path.join(args.directory, filepath))
         # parse object file to find other objects
-        obj_file = dulwich.objects.ShaFile.from_path(abspath)
+        obj_file = dulwich.objects.ShaFile.from_path(str(target))
         return get_referenced_sha1(obj_file)
 
 
-def disable_unsafe_git_files(git_dir: str = ".git") -> None:
+def disable_unsafe_git_files(git_dir: Path = Path(".git")) -> None:
     """Neutralize attacker-controlled files that git would execute.
 
     git-dumper downloads a .git directory from a server the operator does not
@@ -489,24 +476,24 @@ def disable_unsafe_git_files(git_dir: str = ".git") -> None:
     config_paths = []
     hook_paths = []
 
-    for dirpath, _, filenames in os.walk(git_dir):
-        in_hooks_dir = os.path.basename(dirpath) == "hooks"
-        for filename in filenames:
-            if filename == "config":
-                # A `config` file is a GIT_DIR config only at the root or
-                # inside modules/worktrees; a stray tracked file named
-                # "config" elsewhere is harmless, but renaming it is safe too.
-                config_paths.append(os.path.join(dirpath, filename))
-            elif in_hooks_dir and not filename.endswith(".sample"):
-                # git never runs *.sample; any other hook file could execute.
-                hook_paths.append(os.path.join(dirpath, filename))
+    for path in git_dir.rglob("*"):
+        if not path.is_file():
+            continue
+        if path.name == "config":
+            # A `config` file is a GIT_DIR config only at the root or
+            # inside modules/worktrees; a stray tracked file named
+            # "config" elsewhere is harmless, but renaming it is safe too.
+            config_paths.append(path)
+        elif path.parent.name == "hooks" and not path.name.endswith(".sample"):
+            # git never runs *.sample; any other hook file could execute.
+            hook_paths.append(path)
 
     renamed = []
     for path in config_paths + hook_paths:
-        target = path + ".disabled"
+        target = path.with_name(path.name + ".disabled")
         try:
-            os.replace(path, target)
-            renamed.append(path)
+            path.replace(target)
+            renamed.append(str(path))
         except OSError as e:
             printf(
                 f"Warning: could not disable '{path}': {e}\n",
@@ -520,7 +507,7 @@ def disable_unsafe_git_files(git_dir: str = ".git") -> None:
         )
 
 
-def index_escapes_output_dir(directory: str) -> list[str]:
+def index_escapes_output_dir(directory: Path) -> list[str]:
     """Return the list of .git/index paths that would escape the output dir.
 
     git-dumper downloads .git/index verbatim from an untrusted server and then
@@ -537,7 +524,7 @@ def index_escapes_output_dir(directory: str) -> list[str]:
     the output root. Must be called from the repository root (cwd == directory).
     Returns an empty list when the index is absent or entirely safe.
     """
-    if not os.path.isfile(os.path.join(".git", "index")):
+    if not Path(".git", "index").is_file():
         return []
 
     try:
@@ -552,7 +539,7 @@ def index_escapes_output_dir(directory: str) -> list[str]:
         )
         return ["<unreadable index>"]
 
-    root = os.path.realpath(directory)
+    root = directory.resolve()
     unsafe = []
 
     for raw in output.split(b"\x00"):
@@ -561,13 +548,8 @@ def index_escapes_output_dir(directory: str) -> list[str]:
 
         path = raw.decode("utf-8", "surrogateescape")
         components = path.replace("\\", "/").split("/")
-        resolved = os.path.realpath(os.path.join(root, path))
-
-        try:
-            escapes = os.path.commonpath([resolved, root]) != root
-        except ValueError:
-            # Different drive on Windows, or mixed path kinds: not under root.
-            escapes = True
+        resolved = root.joinpath(path).resolve()
+        escapes = not resolved.is_relative_to(root)
 
         if os.path.isabs(path) or ".." in components or escapes:
             unsafe.append(path)
@@ -575,7 +557,7 @@ def index_escapes_output_dir(directory: str) -> list[str]:
     return unsafe
 
 
-def checkout_is_safe(directory: str) -> bool:
+def checkout_is_safe(directory: Path) -> bool:
     """Decide whether `git checkout .` can be run against the dumped index.
 
     If the downloaded index names paths that escape the output directory, rename
@@ -587,9 +569,7 @@ def checkout_is_safe(directory: str) -> bool:
     if not unsafe:
         return True
 
-    os.replace(
-        os.path.join(".git", "index"), os.path.join(".git", "index.disabled")
-    )
+    Path(".git", "index").replace(Path(".git", "index.disabled"))
     listed = ", ".join(unsafe[:10]) + (" ..." if len(unsafe) > 10 else "")
     printf(
         f"error: refusing to run 'git checkout .': .git/index names "
@@ -603,7 +583,7 @@ def checkout_is_safe(directory: str) -> bool:
 
 def fetch_git(
     url: str,
-    directory: str,
+    directory: Path,
     jobs: int,
     retry: int,
     timeout: int,
@@ -616,7 +596,7 @@ def fetch_git(
 ) -> int:
     """Dump a git repository into the output directory"""
 
-    assert os.path.isdir(directory), f"{directory} is not a directory"
+    assert directory.is_dir(), f"{directory} is not a directory"
     assert jobs >= 1, "invalid number of jobs"
     assert retry >= 1, "invalid number of retries"
     assert timeout >= 1, "invalid timeout"
@@ -634,7 +614,7 @@ def fetch_git(
         )
     else:
         session.mount(url, requests.adapters.HTTPAdapter(max_retries=retry))
-    if os.listdir(directory):
+    if any(directory.iterdir()):
         printf(f"Warning: Destination '{directory}' is not empty\n")
 
     # find base url
@@ -645,6 +625,18 @@ def fetch_git(
     if url.endswith(".git"):
         url = url[:-4]
     url = url.rstrip("/")
+
+    worker_args = WorkerArgs(
+        url,
+        directory,
+        retry,
+        timeout,
+        http_headers,
+        client_cert_p12,
+        client_cert_p12_password,
+        method,
+        any_status,
+    )
 
     # check for /.git/HEAD
     try:
@@ -702,25 +694,15 @@ def fetch_git(
             [".git/", ".gitignore"],
             RecursiveDownloadWorker,
             jobs,
-            args=WorkerArgs(
-                url,
-                directory,
-                retry,
-                timeout,
-                http_headers,
-                client_cert_p12,
-                client_cert_p12_password,
-                method,
-                any_status,
-            ),
+            args=worker_args,
         )
 
         os.chdir(directory)
 
         printf("[-] Disabling attacker-controlled config and hooks\n")
-        disable_unsafe_git_files(".git")
+        disable_unsafe_git_files()
 
-        if not checkout_is_safe("."):
+        if not checkout_is_safe(Path(".")):
             return 1
 
         printf("[-] Running git checkout .\n")
@@ -749,22 +731,7 @@ def fetch_git(
         ".git/info/exclude",
         ".git/objects/info/packs",
     ]
-    process_tasks(
-        tasks,
-        DownloadWorker,
-        jobs,
-        args=WorkerArgs(
-            url,
-            directory,
-            retry,
-            timeout,
-            http_headers,
-            client_cert_p12,
-            client_cert_p12_password,
-            method,
-            any_status,
-        ),
-    )
+    process_tasks(tasks, DownloadWorker, jobs, args=worker_args)
 
     # find refs
     printf("[-] Finding refs/\n")
@@ -829,55 +796,22 @@ def fetch_git(
                 ]
             )
 
-    process_tasks(
-        tasks,
-        FindRefsWorker,
-        jobs,
-        args=WorkerArgs(
-            url,
-            directory,
-            retry,
-            timeout,
-            http_headers,
-            client_cert_p12,
-            client_cert_p12_password,
-            method,
-            any_status,
-        ),
-    )
+    process_tasks(tasks, FindRefsWorker, jobs, args=worker_args)
 
     # find packs
     printf("[-] Finding packs\n")
     tasks = []
 
     # use .git/objects/info/packs to find packs
-    info_packs_path = os.path.join(
-        directory, ".git", "objects", "info", "packs"
-    )
-    if os.path.exists(info_packs_path):
-        with open(info_packs_path) as f:
-            info_packs = f.read()
+    info_packs_path = directory / ".git" / "objects" / "info" / "packs"
+    if info_packs_path.exists():
+        info_packs = info_packs_path.read_text()
 
         for sha1 in re.findall(r"pack-([a-f0-9]{40})\.pack", info_packs):
             tasks.append(f".git/objects/pack/pack-{sha1}.idx")
             tasks.append(f".git/objects/pack/pack-{sha1}.pack")
 
-    process_tasks(
-        tasks,
-        DownloadWorker,
-        jobs,
-        args=WorkerArgs(
-            url,
-            directory,
-            retry,
-            timeout,
-            http_headers,
-            client_cert_p12,
-            client_cert_p12_password,
-            method,
-            any_status,
-        ),
-    )
+    process_tasks(tasks, DownloadWorker, jobs, args=worker_args)
 
     # find objects
     printf("[-] Finding objects\n")
@@ -886,39 +820,31 @@ def fetch_git(
 
     # .git/packed-refs, .git/info/refs, .git/refs/*, .git/logs/*
     files = [
-        os.path.join(directory, ".git", "packed-refs"),
-        os.path.join(directory, ".git", "info", "refs"),
-        os.path.join(directory, ".git", "FETCH_HEAD"),
-        os.path.join(directory, ".git", "ORIG_HEAD"),
+        directory / ".git" / "packed-refs",
+        directory / ".git" / "info" / "refs",
+        directory / ".git" / "FETCH_HEAD",
+        directory / ".git" / "ORIG_HEAD",
     ]
-    for dirpath, _, filenames in os.walk(
-        os.path.join(directory, ".git", "refs")
-    ):
-        for filename in filenames:
-            files.append(os.path.join(dirpath, filename))
-    for dirpath, _, filenames in os.walk(
-        os.path.join(directory, ".git", "logs")
-    ):
-        for filename in filenames:
-            files.append(os.path.join(dirpath, filename))
+    for base in (directory / ".git" / "refs", directory / ".git" / "logs"):
+        if base.is_dir():
+            files.extend(p for p in base.rglob("*") if p.is_file())
 
     for filepath in files:
-        if not os.path.exists(filepath):
+        if not filepath.exists():
             continue
 
-        with open(filepath) as f:
-            content = f.read()
+        content = filepath.read_text()
 
         for obj_match in re.findall(r"(^|\s)([a-f0-9]{40})($|\s)", content):
             objs.add(obj_match[1])
 
     # use .git/index to find objects
-    index_path = os.path.join(directory, ".git", "index")
-    if os.path.exists(index_path):
+    index_path = directory / ".git" / "index"
+    if index_path.exists():
         # A corrupt/garbage index (e.g. an error page saved via --any-status)
         # must not abort the whole dump; skip it and rely on other sources.
         try:
-            index = dulwich.index.Index(index_path)
+            index = dulwich.index.Index(str(index_path))
 
             for entry in index.iterobjects():
                 objs.add(entry[1].decode())
@@ -929,23 +855,22 @@ def fetch_git(
             )
 
     # use packs to find more objects to fetch, and objects that are packed
-    pack_file_dir = os.path.join(directory, ".git", "objects", "pack")
-    if os.path.isdir(pack_file_dir):
-        for filename in os.listdir(pack_file_dir):
-            if filename.startswith("pack-") and filename.endswith(".pack"):
-                pack_data_path = os.path.join(pack_file_dir, filename)
-                pack_idx_path = os.path.join(
-                    pack_file_dir, filename[:-5] + ".idx"
-                )
+    pack_file_dir = directory / ".git" / "objects" / "pack"
+    if pack_file_dir.is_dir():
+        for pack_path in pack_file_dir.iterdir():
+            if pack_path.name.startswith("pack-") and pack_path.suffix == (
+                ".pack"
+            ):
+                pack_idx_path = pack_path.with_suffix(".idx")
                 # A corrupt pack/idx (e.g. an error page saved via --any-status)
                 # must not abort the dump; skip it and continue.
                 try:
                     pack_data = dulwich.pack.PackData(
-                        pack_data_path,
+                        str(pack_path),
                         object_format=dulwich.object_format.DEFAULT_OBJECT_FORMAT,
                     )
                     pack_idx = dulwich.pack.load_pack_index(
-                        pack_idx_path,
+                        str(pack_idx_path),
                         object_format=dulwich.object_format.DEFAULT_OBJECT_FORMAT,
                     )
                     pack = dulwich.pack.Pack.from_objects(pack_data, pack_idx)
@@ -955,7 +880,8 @@ def fetch_git(
                         objs |= set(get_referenced_sha1(obj_file))
                 except Exception as e:
                     printf(
-                        f"[-] Skipping unparseable pack {filename}: {e}\n",
+                        f"[-] Skipping unparseable pack {pack_path.name}: "
+                        f"{e}\n",
                         file=sys.stderr,
                     )
 
@@ -965,32 +891,22 @@ def fetch_git(
         objs,
         FindObjectsWorker,
         jobs,
-        args=WorkerArgs(
-            url,
-            directory,
-            retry,
-            timeout,
-            http_headers,
-            client_cert_p12,
-            client_cert_p12_password,
-            method,
-            any_status,
-        ),
+        args=worker_args,
         tasks_done=packed_objs,
     )
 
     # git checkout
     os.chdir(directory)
-    disable_unsafe_git_files(".git")
+    disable_unsafe_git_files()
 
-    if not checkout_is_safe("."):
+    if not checkout_is_safe(Path(".")):
         return 1
 
     printf("[-] Running git checkout .\n")
     # ignore errors
     subprocess.call(
         ["git", "checkout", "."],
-        stderr=open(os.devnull, "wb"),
+        stderr=subprocess.DEVNULL,
         env=environment,
     )
 
@@ -1117,20 +1033,22 @@ def main() -> None:
             parser.error(f"invalid proxy, got `{args.proxy}`")
 
     # output directory
-    if not os.path.exists(args.directory):
-        os.makedirs(args.directory)
+    output_dir = Path(args.directory)
+    if not output_dir.exists():
+        output_dir.mkdir(parents=True)
 
-    if not os.path.isdir(args.directory):
+    if not output_dir.is_dir():
         parser.error(f"`{args.directory}` is not a directory")
 
     # client certificate
     if args.client_cert_p12:
-        if not os.path.exists(args.client_cert_p12):
+        cert = Path(args.client_cert_p12)
+        if not cert.exists():
             parser.error(
                 f"client certificate `{args.client_cert_p12}` does not exist"
             )
 
-        if not os.path.isfile(args.client_cert_p12):
+        if not cert.is_file():
             parser.error(
                 f"client certificate `{args.client_cert_p12}` is not a file"
             )
@@ -1144,7 +1062,7 @@ def main() -> None:
     sys.exit(
         fetch_git(
             args.url,
-            args.directory,
+            output_dir,
             args.jobs,
             args.retry,
             args.timeout,

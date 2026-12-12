@@ -96,7 +96,7 @@ def verify_response(
         return f"responded with status code {response.status_code}"
     elif (
         "Content-Length" in response.headers
-        and response.headers["Content-Length"] == 0
+        and int(response.headers["Content-Length"]) == 0
     ):
         return "responded with a zero-length body"
     elif (

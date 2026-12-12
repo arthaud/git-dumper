@@ -92,26 +92,23 @@ def get_indexed_files(
 
 def verify_response(
     response: requests.Response, any_status: bool = False
-) -> tuple[bool, str]:
-    """Return (is_valid, reason). `reason` is empty when the response is valid,
-    otherwise a short phrase describing why it was rejected."""
+) -> str | None:
+    """Return None if the response is valid, otherwise a short phrase
+    describing why it was rejected."""
     if not any_status and response.status_code != 200:
-        return (
-            False,
-            f"responded with status code {response.status_code}",
-        )
+        return f"responded with status code {response.status_code}"
     elif (
         "Content-Length" in response.headers
         and response.headers["Content-Length"] == 0
     ):
-        return False, "responded with a zero-length body"
+        return "responded with a zero-length body"
     elif (
         "Content-Type" in response.headers
         and "text/html" in response.headers["Content-Type"]
     ):
-        return False, "responded with HTML"
+        return "responded with HTML"
     else:
-        return True, ""
+        return None
 
 
 def create_intermediate_dirs(path: str) -> None:
@@ -307,10 +304,10 @@ class DownloadWorker(Worker):
                 f"[{response.status_code}]\n"
             )
 
-            valid, error_message = verify_response(response, args.any_status)
-            if not valid:
+            error = verify_response(response, args.any_status)
+            if error is not None:
                 printf(
-                    f"[-] {args.url}/{filepath} {error_message}\n",
+                    f"[-] {args.url}/{filepath} {error}\n",
                     file=sys.stderr,
                 )
                 return []
@@ -363,12 +360,10 @@ class RecursiveDownloadWorker(DownloadWorker):
                     for filename in get_indexed_files(response, args.directory)
                 ]
             else:  # file
-                valid, error_message = verify_response(
-                    response, args.any_status
-                )
-                if not valid:
+                error = verify_response(response, args.any_status)
+                if error is not None:
                     printf(
-                        f"[-] {args.url}/{filepath} {error_message}\n",
+                        f"[-] {args.url}/{filepath} {error}\n",
                         file=sys.stderr,
                     )
                     return []
@@ -400,10 +395,10 @@ class FindRefsWorker(DownloadWorker):
             f"[-] Fetching {args.url}/{filepath} [{response.status_code}]\n"
         )
 
-        valid, error_message = verify_response(response, args.any_status)
-        if not valid:
+        error = verify_response(response, args.any_status)
+        if error is not None:
             printf(
-                f"[-] {args.url}/{filepath} {error_message}\n",
+                f"[-] {args.url}/{filepath} {error}\n",
                 file=sys.stderr,
             )
             return []
@@ -449,10 +444,10 @@ class FindObjectsWorker(DownloadWorker):
                 f"[{response.status_code}]\n"
             )
 
-            valid, error_message = verify_response(response, args.any_status)
-            if not valid:
+            error = verify_response(response, args.any_status)
+            if error is not None:
                 printf(
-                    f"[-] {args.url}/{filepath} {error_message}\n",
+                    f"[-] {args.url}/{filepath} {error}\n",
                     file=sys.stderr,
                 )
                 return []
@@ -666,10 +661,10 @@ def fetch_git(
 
     printf(f"[{response.status_code}]\n")
 
-    valid, error_message = verify_response(response, any_status)
-    if not valid:
+    error = verify_response(response, any_status)
+    if error is not None:
         printf(
-            f"[-] {url}/.git/HEAD {error_message}\n",
+            f"[-] {url}/.git/HEAD {error}\n",
             file=sys.stderr,
         )
         return 1

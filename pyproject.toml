@@ -1,6 +1,6 @@
 [project]
 name = "git-dumper"
-version = "1.0.10"
+version = "1.0.11"
 description = "A tool to dump a git repository from a website"
 readme = "README.md"
 license = { text = "MIT" }

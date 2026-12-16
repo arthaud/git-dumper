@@ -532,8 +532,8 @@ def disable_unsafe_git_files(git_dir: Path = Path(".git")) -> None:
         )
 
 
-def index_escapes_output_dir(directory: Path) -> list[str]:
-    """Return the list of .git/index paths that would escape the output dir.
+def unsafe_index_paths(directory: Path) -> list[str]:
+    """Return the list of .git/index paths that are unsafe to check out.
 
     git-dumper downloads .git/index verbatim from an untrusted server and then
     runs `git checkout .`, which writes each tracked blob to the path the index
@@ -542,12 +542,26 @@ def index_escapes_output_dir(directory: Path) -> list[str]:
     a shell rc file). git refuses to *record* such a path, so it can only arrive
     through a downloaded index -- which is exactly what we have here.
 
+    Two distinct dangers are rejected here:
+
+    1. Paths that escape the output root (absolute, a `..` component, or a
+       resolved target outside the root) -- checkout would write outside the
+       dump directory entirely.
+
+    2. Paths that resolve *inside* the git directory (`.git/...`). No legitimate
+       working-tree file lives there, but a crafted entry named e.g.
+       `.git/config`, `.git/hooks/pre-commit` or `.git/modules/x/config` would
+       be written by checkout -- resurrecting exactly the attacker-controlled
+       config and hooks that disable_unsafe_git_files() just neutralized, and
+       re-arming command execution. git's own `.git`-component protection does
+       block most of these, but it is fragile across filesystems (case-folding,
+       `.gIt`, trailing dot/space, `git~1`), so we refuse them ourselves.
+
     Paths are enumerated with `git ls-files -z`: that is git's own index reader,
     so it reports the same paths `git checkout .` will act on (verified: a
-    `../../` entry shows up here and does escape on checkout). An entry is
-    rejected when it is absolute, contains a `..` component, or resolves outside
-    the output root. Must be called from the repository root (cwd == directory).
-    Returns an empty list when the index is absent or entirely safe.
+    `../../` entry shows up here and does escape on checkout). Must be called
+    from the repository root (cwd == directory). Returns an empty list when the
+    index is absent or entirely safe.
     """
     if not Path(".git", "index").is_file():
         return []
@@ -565,6 +579,7 @@ def index_escapes_output_dir(directory: Path) -> list[str]:
         return ["<unreadable index>"]
 
     root = directory.resolve()
+    git_dir = (root / ".git").resolve()
     unsafe = []
 
     for raw in output.split(b"\x00"):
@@ -575,8 +590,9 @@ def index_escapes_output_dir(directory: Path) -> list[str]:
         components = path.replace("\\", "/").split("/")
         resolved = root.joinpath(path).resolve()
         escapes = not resolved.is_relative_to(root)
+        in_git_dir = resolved == git_dir or resolved.is_relative_to(git_dir)
 
-        if os.path.isabs(path) or ".." in components or escapes:
+        if os.path.isabs(path) or ".." in components or escapes or in_git_dir:
             unsafe.append(path)
 
     return unsafe
@@ -585,12 +601,13 @@ def index_escapes_output_dir(directory: Path) -> list[str]:
 def checkout_is_safe(directory: Path) -> bool:
     """Decide whether `git checkout .` can be run against the dumped index.
 
-    If the downloaded index names paths that escape the output directory, rename
-    it to .git/index.disabled (so a later manual checkout can't fire it either)
-    and return False. Returns True when checkout is safe. Call from the
-    repository root (cwd == directory).
+    If the downloaded index names paths that escape the output directory or that
+    land inside .git (which would resurrect the config/hooks neutralized by
+    disable_unsafe_git_files), rename it to .git/index.disabled (so a later
+    manual checkout can't fire it either) and return False. Returns True when
+    checkout is safe. Call from the repository root (cwd == directory).
     """
-    unsafe = index_escapes_output_dir(directory)
+    unsafe = unsafe_index_paths(directory)
     if not unsafe:
         return True
 
@@ -598,7 +615,8 @@ def checkout_is_safe(directory: Path) -> bool:
     listed = ", ".join(unsafe[:10]) + (" ..." if len(unsafe) > 10 else "")
     printf(
         f"error: refusing to run 'git checkout .': .git/index names "
-        f"{len(unsafe)} path(s) that escape the output directory: {listed}\n"
+        f"{len(unsafe)} path(s) that escape the output directory or write "
+        f"inside .git: {listed}\n"
         "The index was renamed to .git/index.disabled; .git is left intact "
         "for manual inspection.\n",
         file=sys.stderr,

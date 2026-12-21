@@ -64,10 +64,14 @@ def is_safe_path(path: str, directory: Path) -> bool:
 
 
 def get_indexed_files(
-    response: requests.Response, directory: Path
+    response: requests.Response,
+    directory: Path,
+    text: str | None = None,
 ) -> list[str]:
     """Return all the files in the directory index webpage"""
-    html = bs4.BeautifulSoup(response.text, "html.parser")
+    html = bs4.BeautifulSoup(
+        response.text if text is None else text, "html.parser"
+    )
     files = []
 
     for link in html.find_all("a"):
@@ -87,25 +91,95 @@ def get_indexed_files(
     return files
 
 
+def _parse_content_length(value: str) -> int | None:
+    """Parse a Content-Length header, or return None if it is malformed.
+
+    The header is attacker-controlled: a non-numeric or negative value must
+    reject the response, not crash the run with ValueError.
+    """
+    try:
+        length = int(value)
+    except ValueError:
+        return None
+    return length if length >= 0 else None
+
+
+def read_response_capped(
+    response: requests.Response, max_response_bytes: int
+) -> bytes | None:
+    """Read a response body, or return None if it exceeds the byte limit.
+
+    The request budget caps how many requests a malicious server can make
+    us issue, but not how large each response is: without a byte limit a
+    single endless (or trickling) body fills memory or disk. A limit
+    <= 0 means unlimited.
+    """
+    chunks = []
+    total = 0
+    for chunk in response.iter_content(4096):
+        if not chunk:
+            continue
+        total += len(chunk)
+        if 0 < max_response_bytes < total:
+            return None
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def write_response_capped(
+    response: requests.Response, target: Path, max_response_bytes: int
+) -> bool:
+    """Stream a response body to `target`, enforcing the byte limit.
+
+    Returns False (and removes the partial file, so a later run does not
+    mistake it for a complete download) if the limit is exceeded.
+    """
+    total = 0
+    with target.open("wb") as f:
+        for chunk in response.iter_content(4096):
+            if not chunk:
+                continue
+            total += len(chunk)
+            if 0 < max_response_bytes < total:
+                break
+            f.write(chunk)
+        else:
+            return True
+    target.unlink(missing_ok=True)
+    return False
+
+
 def verify_response(
-    response: requests.Response, any_status: bool = False
+    response: requests.Response,
+    any_status: bool = False,
+    max_response_bytes: int = 0,
 ) -> str | None:
     """Return None if the response is valid, otherwise a short phrase
     describing why it was rejected."""
     if not any_status and response.status_code != 200:
         return f"responded with status code {response.status_code}"
-    elif (
-        "Content-Length" in response.headers
-        and int(response.headers["Content-Length"]) == 0
-    ):
-        return "responded with a zero-length body"
-    elif (
+
+    if "Content-Length" in response.headers:
+        content_length = _parse_content_length(
+            response.headers["Content-Length"]
+        )
+        if content_length is None:
+            return "responded with an invalid Content-Length"
+        if content_length == 0:
+            return "responded with a zero-length body"
+        if 0 < max_response_bytes < content_length:
+            return (
+                "responded with a body larger than the "
+                f"{max_response_bytes}-byte limit"
+            )
+
+    if (
         "Content-Type" in response.headers
         and "text/html" in response.headers["Content-Type"]
     ):
         return "responded with HTML"
-    else:
-        return None
+
+    return None
 
 
 def create_intermediate_dirs(path: Path) -> None:
@@ -145,6 +219,7 @@ class WorkerArgs:
     client_cert_p12_password: str | None = None
     method: str = "GET"
     any_status: bool = False
+    max_response_bytes: int = 1024 * 1024 * 1024
 
 
 @dataclass
@@ -320,7 +395,9 @@ class DownloadWorker(Worker):
                 f"[{response.status_code}]\n"
             )
 
-            error = verify_response(response, args.any_status)
+            error = verify_response(
+                response, args.any_status, args.max_response_bytes
+            )
             if error is not None:
                 printf(
                     f"[-] {args.url}/{filepath} {error}\n",
@@ -330,11 +407,15 @@ class DownloadWorker(Worker):
 
             create_intermediate_dirs(target)
 
-            # write file
-            with target.open("wb") as f:
-                for chunk in response.iter_content(4096):
-                    f.write(chunk)
-
+            if not write_response_capped(
+                response, target, args.max_response_bytes
+            ):
+                printf(
+                    f"[-] {args.url}/{filepath} exceeded the "
+                    f"{args.max_response_bytes}-byte limit; "
+                    f"re-run with a larger '--max-response-bytes'\n",
+                    file=sys.stderr,
+                )
             return []
 
 
@@ -369,14 +450,35 @@ class RecursiveDownloadWorker(DownloadWorker):
                 return [filepath + "/"]
 
             if filepath.endswith("/"):  # directory index
-                assert is_html(response)
+                if not is_html(response):
+                    printf(
+                        f"[-] {args.url}/{filepath} is not a "
+                        f"directory index\n",
+                        file=sys.stderr,
+                    )
+                    return []
+
+                body = read_response_capped(response, args.max_response_bytes)
+                if body is None:
+                    printf(
+                        f"[-] {args.url}/{filepath} exceeded the "
+                        f"{args.max_response_bytes}-byte limit\n",
+                        file=sys.stderr,
+                    )
+                    return []
 
                 return [
                     filepath + filename
-                    for filename in get_indexed_files(response, args.directory)
+                    for filename in get_indexed_files(
+                        response,
+                        args.directory,
+                        body.decode("utf-8", "replace"),
+                    )
                 ]
             else:  # file
-                error = verify_response(response, args.any_status)
+                error = verify_response(
+                    response, args.any_status, args.max_response_bytes
+                )
                 if error is not None:
                     printf(
                         f"[-] {args.url}/{filepath} {error}\n",
@@ -386,11 +488,16 @@ class RecursiveDownloadWorker(DownloadWorker):
 
                 create_intermediate_dirs(target)
 
-                # write file
-                with target.open("wb") as f:
-                    for chunk in response.iter_content(4096):
-                        f.write(chunk)
-
+                if not write_response_capped(
+                    response, target, args.max_response_bytes
+                ):
+                    printf(
+                        f"[-] {args.url}/{filepath} exceeded the "
+                        f"{args.max_response_bytes}-byte limit; "
+                        f"re-run with a larger "
+                        f"'--max-response-bytes'\n",
+                        file=sys.stderr,
+                    )
                 return []
 
 
@@ -398,43 +505,59 @@ class FindRefsWorker(DownloadWorker):
     """Find refs/"""
 
     def do_task(self, filepath: str, /, args: WorkerArgs) -> list[str]:
-        response = self.session.request(
-            args.method,
-            f"{args.url}/{filepath}",
-            allow_redirects=False,
-            timeout=args.timeout,
-        )
-        printf(
-            f"[-] Fetching {args.url}/{filepath} [{response.status_code}]\n"
-        )
-
-        error = verify_response(response, args.any_status)
-        if error is not None:
-            printf(
-                f"[-] {args.url}/{filepath} {error}\n",
-                file=sys.stderr,
+        with closing(
+            self.session.request(
+                args.method,
+                f"{args.url}/{filepath}",
+                allow_redirects=False,
+                stream=True,
+                timeout=args.timeout,
             )
-            return []
+        ) as response:
+            printf(
+                f"[-] Fetching {args.url}/{filepath} "
+                f"[{response.status_code}]\n"
+            )
 
-        target = args.directory / filepath
-        create_intermediate_dirs(target)
+            error = verify_response(
+                response, args.any_status, args.max_response_bytes
+            )
+            if error is not None:
+                printf(
+                    f"[-] {args.url}/{filepath} {error}\n",
+                    file=sys.stderr,
+                )
+                return []
 
-        # write file
-        with target.open("w") as f:
-            f.write(response.text)
+            body = read_response_capped(response, args.max_response_bytes)
+            if body is None:
+                printf(
+                    f"[-] {args.url}/{filepath} exceeded the "
+                    f"{args.max_response_bytes}-byte limit\n",
+                    file=sys.stderr,
+                )
+                return []
 
-        # find refs
-        tasks = []
+            text = body.decode(response.encoding or "utf-8", "replace")
 
-        for ref_match in re.findall(
-            r"(refs(/[a-zA-Z0-9\-\.\_\*]+)+)", response.text
-        ):
-            ref = ref_match[0]
-            if not ref.endswith("*") and is_safe_path(ref, args.directory):
-                tasks.append(f".git/{ref}")
-                tasks.append(f".git/logs/{ref}")
+            target = args.directory / filepath
+            create_intermediate_dirs(target)
 
-        return tasks
+            with target.open("w") as f:
+                f.write(text)
+
+            # find refs
+            tasks = []
+
+            for ref_match in re.findall(
+                r"(refs(/[a-zA-Z0-9\-\.\_\*]+)+)", text
+            ):
+                ref = ref_match[0]
+                if not ref.endswith("*") and is_safe_path(ref, args.directory):
+                    tasks.append(f".git/{ref}")
+                    tasks.append(f".git/logs/{ref}")
+
+            return tasks
 
 
 class FindObjectsWorker(DownloadWorker):
@@ -447,30 +570,43 @@ class FindObjectsWorker(DownloadWorker):
         if target.is_file():
             printf(f"[-] Already downloaded {args.url}/{filepath}\n")
         else:
-            response = self.session.request(
-                args.method,
-                f"{args.url}/{filepath}",
-                allow_redirects=False,
-                timeout=args.timeout,
-            )
-            printf(
-                f"[-] Fetching {args.url}/{filepath} "
-                f"[{response.status_code}]\n"
-            )
-
-            error = verify_response(response, args.any_status)
-            if error is not None:
-                printf(
-                    f"[-] {args.url}/{filepath} {error}\n",
-                    file=sys.stderr,
+            with closing(
+                self.session.request(
+                    args.method,
+                    f"{args.url}/{filepath}",
+                    allow_redirects=False,
+                    stream=True,
+                    timeout=args.timeout,
                 )
-                return []
+            ) as response:
+                printf(
+                    f"[-] Fetching {args.url}/{filepath} "
+                    f"[{response.status_code}]\n"
+                )
 
-            create_intermediate_dirs(target)
+                error = verify_response(
+                    response, args.any_status, args.max_response_bytes
+                )
+                if error is not None:
+                    printf(
+                        f"[-] {args.url}/{filepath} {error}\n",
+                        file=sys.stderr,
+                    )
+                    return []
 
-            # write file
-            with target.open("wb") as f:
-                f.write(response.content)
+                create_intermediate_dirs(target)
+
+                if not write_response_capped(
+                    response, target, args.max_response_bytes
+                ):
+                    printf(
+                        f"[-] {args.url}/{filepath} exceeded the "
+                        f"{args.max_response_bytes}-byte limit; "
+                        f"re-run with a larger "
+                        f"'--max-response-bytes'\n",
+                        file=sys.stderr,
+                    )
+                    return []
 
         # parse object file to find other objects
         obj_file = dulwich.objects.ShaFile.from_path(str(target))
@@ -651,6 +787,7 @@ def fetch_git(
     method: str = "GET",
     any_status: bool = False,
     max_requests: int = 10000,
+    max_response_bytes: int = 1024 * 1024 * 1024,
 ) -> int:
     """Dump a git repository into the output directory"""
 
@@ -658,6 +795,7 @@ def fetch_git(
     assert jobs >= 1, "invalid number of jobs"
     assert retry >= 1, "invalid number of retries"
     assert timeout >= 1, "invalid timeout"
+    assert max_response_bytes >= 0, "invalid max response bytes"
 
     budget = RequestBudget(max_requests)
 
@@ -692,6 +830,7 @@ def fetch_git(
         client_cert_p12_password,
         method,
         any_status,
+        max_response_bytes,
     )
 
     # check for /.git/HEAD
@@ -702,21 +841,35 @@ def fetch_git(
             f"{url}/.git/HEAD",
             timeout=timeout,
             allow_redirects=False,
+            stream=True,
         )
     except Exception as e:
         printf(f"\nerror: Unable to connect to {url}. Error: {e}\n")
         return 1
 
-    printf(f"[{response.status_code}]\n")
+    with closing(response):
+        printf(f"[{response.status_code}]\n")
 
-    error = verify_response(response, any_status)
-    if error is not None:
-        printf(
-            f"[-] {url}/.git/HEAD {error}\n",
-            file=sys.stderr,
-        )
-        return 1
-    elif not re.match(r"^(ref:.*|[0-9a-f]{40}$)", response.text.strip()):
+        error = verify_response(response, any_status, max_response_bytes)
+        if error is not None:
+            printf(
+                f"[-] {url}/.git/HEAD {error}\n",
+                file=sys.stderr,
+            )
+            return 1
+
+        head_body = read_response_capped(response, max_response_bytes)
+        if head_body is None:
+            printf(
+                f"[-] {url}/.git/HEAD exceeded the "
+                f"{max_response_bytes}-byte limit\n",
+                file=sys.stderr,
+            )
+            return 1
+
+        head_text = head_body.decode("utf-8", "replace")
+
+    if not re.match(r"^(ref:.*|[0-9a-f]{40}$)", head_text.strip()):
         printf(
             f"error: {url}/.git/HEAD is not a git HEAD file\n",
             file=sys.stderr,
@@ -749,14 +902,27 @@ def fetch_git(
 
     # check for directory listing
     printf(f"[-] Testing {url}/.git/ ")
-    response = session.request(method, f"{url}/.git/", allow_redirects=False)
-    printf(f"[{response.status_code}]\n")
+    with closing(
+        session.request(
+            method,
+            f"{url}/.git/",
+            allow_redirects=False,
+            stream=True,
+            timeout=timeout,
+        )
+    ) as response:
+        printf(f"[{response.status_code}]\n")
+        listing_text = None
+        if (response.status_code == 200 or any_status) and is_html(response):
+            listing_body = read_response_capped(response, max_response_bytes)
+            if listing_body is not None:
+                listing_text = listing_body.decode("utf-8", "replace")
 
-    if (
-        (response.status_code == 200 or any_status)
-        and is_html(response)
-        and "HEAD" in get_indexed_files(response, directory)
-    ):
+        has_listing = listing_text is not None and "HEAD" in get_indexed_files(
+            response, directory, listing_text
+        )
+
+    if has_listing:
         printf("[-] Fetching .git recursively\n")
         process_tasks(
             [".git/", ".gitignore"],
@@ -1047,6 +1213,14 @@ def main() -> None:
         "use 0 for no limit)",
     )
     parser.add_argument(
+        "--max-response-bytes",
+        type=int,
+        default=1024 * 1024 * 1024,
+        help="maximum size in bytes of a single response body, to "
+        "bound a malicious server that streams an endless body "
+        "(default 1073741824; use 0 for no limit)",
+    )
+    parser.add_argument(
         "-u",
         "--user-agent",
         type=str,
@@ -1083,6 +1257,11 @@ def main() -> None:
     # timeout
     if args.timeout < 1:
         parser.error(f"invalid timeout, got `{args.timeout}`")
+
+    if args.max_response_bytes < 0:
+        parser.error(
+            f"invalid max response bytes, got `{args.max_response_bytes}`"
+        )
 
     # header
     http_headers = {"User-Agent": args.user_agent}
@@ -1170,6 +1349,7 @@ def main() -> None:
             args.method,
             args.any_status,
             args.budget,
+            args.max_response_bytes,
         )
     )
 

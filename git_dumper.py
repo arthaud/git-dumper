@@ -729,9 +729,21 @@ def fetch_git(
     if configured_proxy is not None:
         proxy_type = configured_proxy[0]
         assert isinstance(proxy_type, int)
-        proxy_types = ["http", "socks4h", "socks5h"]
+        proxy_schemes = {
+            socks.PROXY_TYPE_SOCKS4: "socks4h",
+            socks.PROXY_TYPE_SOCKS5: "socks5h",
+            socks.PROXY_TYPE_HTTP: "http",
+        }
+        credentials = ""
+        if configured_proxy[4]:
+            credentials = urllib.parse.quote(configured_proxy[4], safe="")
+            if configured_proxy[5]:
+                credentials += ":" + urllib.parse.quote(
+                    configured_proxy[5], safe=""
+                )
+            credentials += "@"
         environment["ALL_PROXY"] = (
-            f"http.proxy={proxy_types[proxy_type]}://"
+            f"http.proxy={proxy_schemes[proxy_type]}://{credentials}"
             f"{configured_proxy[1]}:{configured_proxy[2]}"
         )
 
@@ -980,7 +992,11 @@ def main() -> None:
     )
     parser.add_argument("url", metavar="URL", help="url")
     parser.add_argument("directory", metavar="DIR", help="output directory")
-    parser.add_argument("--proxy", help="use the specified proxy")
+    parser.add_argument(
+        "--proxy",
+        help="use the specified proxy "
+        "(e.g. socks5:host:port or http://user:password@host:port)",
+    )
     parser.add_argument(
         "-X",
         "--method",
@@ -1084,15 +1100,28 @@ def main() -> None:
     if args.proxy:
         proxy_valid = False
 
+        # an optional `user:password@` (percent-encoded) may precede the host
+        auth = r"(?:([^:@/]*)(?::([^@/]*))?@)?"
         for pattern, proxy_type in [
-            (r"^socks5:(.*):(\d+)$", socks.PROXY_TYPE_SOCKS5),
-            (r"^socks4:(.*):(\d+)$", socks.PROXY_TYPE_SOCKS4),
-            (r"^http://(.*):(\d+)$", socks.PROXY_TYPE_HTTP),
-            (r"^(.*):(\d+)$", socks.PROXY_TYPE_SOCKS5),
+            (rf"^socks5:{auth}(.*):(\d+)$", socks.PROXY_TYPE_SOCKS5),
+            (rf"^socks4:{auth}(.*):(\d+)$", socks.PROXY_TYPE_SOCKS4),
+            (rf"^http://{auth}(.*):(\d+)$", socks.PROXY_TYPE_HTTP),
+            (rf"^{auth}(.*):(\d+)$", socks.PROXY_TYPE_SOCKS5),
         ]:
             m = re.match(pattern, args.proxy)
             if m:
-                socks.setdefaultproxy(proxy_type, m.group(1), int(m.group(2)))
+                username, password, host, port = m.groups()
+                socks.setdefaultproxy(
+                    proxy_type,
+                    host,
+                    int(port),
+                    username=urllib.parse.unquote(username)
+                    if username
+                    else None,
+                    password=urllib.parse.unquote(password)
+                    if password
+                    else None,
+                )
                 socket.socket = socks.socksocket
                 proxy_valid = True
                 break

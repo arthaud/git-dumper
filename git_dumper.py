@@ -63,15 +63,9 @@ def is_safe_path(path: str, directory: Path) -> bool:
     return target.is_relative_to(root)
 
 
-def get_indexed_files(
-    response: requests.Response,
-    directory: Path,
-    text: str | None = None,
-) -> list[str]:
+def get_indexed_files(text: str, directory: Path) -> list[str]:
     """Return all the files in the directory index webpage"""
-    html = bs4.BeautifulSoup(
-        response.text if text is None else text, "html.parser"
-    )
+    html = bs4.BeautifulSoup(text, "html.parser")
     files = []
 
     for link in html.find_all("a"):
@@ -470,9 +464,8 @@ class RecursiveDownloadWorker(DownloadWorker):
                 return [
                     filepath + filename
                     for filename in get_indexed_files(
-                        response,
-                        args.directory,
                         body.decode("utf-8", "replace"),
+                        args.directory,
                     )
                 ]
             else:  # file
@@ -919,7 +912,7 @@ def fetch_git(
                 listing_text = listing_body.decode("utf-8", "replace")
 
         has_listing = listing_text is not None and "HEAD" in get_indexed_files(
-            response, directory, listing_text
+            listing_text, directory
         )
 
     if has_listing:

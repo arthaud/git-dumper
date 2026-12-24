@@ -190,7 +190,12 @@ def get_referenced_sha1(obj_file: dulwich.objects.ShaFile) -> list[str]:
             ]
         case dulwich.objects.Tree():
             return [item.sha.decode() for item in obj_file.iteritems()]
-        case dulwich.objects.Blob() | dulwich.objects.Tag():
+        case dulwich.objects.Tag():
+            # Follow the tagged object: an annotated tag may be the only
+            # reference to its commit (no branch, no peeled packed-refs
+            # line), and returning [] would leave that commit unfetched.
+            return [obj_file.object[1].decode()]
+        case dulwich.objects.Blob():
             return []
         case _:
             printf(
@@ -622,6 +627,12 @@ def disable_unsafe_git_files(git_dir: Path = Path(".git")) -> None:
     suffix for manual inspection. This covers the root repository as well as
     nested submodule (.git/modules/*) and worktree (.git/worktrees/*) GIT_DIRs.
 
+    Also renamed: `commondir` and `objects/info/{,http-}alternates`.
+    A downloaded `commondir` redirects git to another GIT_DIR on the
+    operator's disk (whose config/hooks were never neutralized), and
+    alternates make git read objects from attacker-chosen local paths
+    or URLs; neither is needed to inspect the dump.
+
     Note: .gitattributes is deliberately left in place. It is ordinary tracked
     source the operator wants, and it cannot run anything on its own -- the
     smudge/clean command it names lives in config, which this function
@@ -633,7 +644,11 @@ def disable_unsafe_git_files(git_dir: Path = Path(".git")) -> None:
     for path in git_dir.rglob("*"):
         if not path.is_file():
             continue
-        if path.name == "config":
+        if path.name in ("config", "commondir") or (
+            path.name in ("alternates", "http-alternates")
+            and path.parent.name == "info"
+            and path.parent.parent.name == "objects"
+        ):
             # A `config` file is a GIT_DIR config only at the root or
             # inside modules/worktrees; a stray tracked file named
             # "config" elsewhere is harmless, but renaming it is safe too.

@@ -44,6 +44,23 @@ def is_html(response: requests.Response) -> bool:
     )
 
 
+def normalized_name(name: str) -> str:
+    """Return `name` as a case-insensitive filesystem would see it.
+
+    The macOS and Windows defaults fold case, and Windows also strips
+    trailing dots and spaces and treats `name:stream` as an alternate
+    data stream of `name`. So `CONFIG`, `config.` and `config::$DATA`
+    can all name the file git reads as `.git/config`, and a check that
+    only matches the canonical spelling is bypassed by renaming.
+    """
+    base = name.split(":", 1)[0]
+    # Strip trailing dots/spaces, but keep "." and ".." themselves:
+    # ".. " still names the parent directory on Windows.
+    while base not in (".", "..") and base[-1:] in (".", " "):
+        base = base[:-1]
+    return base.lower()
+
+
 def is_safe_path(path: str, directory: Path) -> bool:
     """Return True if writing attacker-controlled `path` stays in `directory`.
 
@@ -55,7 +72,7 @@ def is_safe_path(path: str, directory: Path) -> bool:
     if ntpath.isabs(path) or normalized.startswith("/"):
         return False
 
-    if ".." in normalized.split("/"):
+    if ".." in [normalized_name(part) for part in normalized.split("/")]:
         return False
 
     root = directory.resolve()
@@ -644,17 +661,29 @@ def disable_unsafe_git_files(git_dir: Path = Path(".git")) -> None:
     for path in git_dir.rglob("*"):
         if not path.is_file():
             continue
-        if path.name in ("config", "commondir") or (
-            path.name in ("alternates", "http-alternates")
-            and path.parent.name == "info"
-            and path.parent.parent.name == "objects"
+        if normalized_name(path.name) in (
+            "config",
+            "config.worktree",
+            "commondir",
+        ) or (
+            normalized_name(path.name) in ("alternates", "http-alternates")
+            and normalized_name(path.parent.name) == "info"
+            and normalized_name(path.parent.parent.name) == "objects"
         ):
             # A `config` file is a GIT_DIR config only at the root or
             # inside modules/worktrees; a stray tracked file named
             # "config" elsewhere is harmless, but renaming it is safe too.
+            # Match case-insensitively: on a case-insensitive filesystem
+            # a downloaded `CONFIG` is the config git reads, and
+            # `config.worktree` is read the same way when the
+            # worktree-config extension is on.
             config_paths.append(path)
-        elif path.parent.name == "hooks" and not path.name.endswith(".sample"):
+        elif normalized_name(path.parent.name) == "hooks" and not (
+            normalized_name(path.name).endswith(".sample")
+        ):
             # git never runs *.sample; any other hook file could execute.
+            # The hooks directory is matched case-insensitively for the
+            # same reason as the config file above.
             hook_paths.append(path)
 
     renamed = []
@@ -731,10 +760,20 @@ def unsafe_index_paths(directory: Path) -> list[str]:
             continue
 
         path = raw.decode("utf-8", "surrogateescape")
-        components = path.replace("\\", "/").split("/")
+        components = [
+            normalized_name(part)
+            for part in path.replace("\\", "/").split("/")
+        ]
         resolved = root.joinpath(path).resolve()
         escapes = not resolved.is_relative_to(root)
-        in_git_dir = resolved == git_dir or resolved.is_relative_to(git_dir)
+        in_git_dir = (
+            resolved == git_dir
+            or resolved.is_relative_to(git_dir)
+            # `.GIT/config` resolves inside .git only on a filesystem
+            # that folds case; refuse the component by name so the
+            # check does not depend on resolve() canonicalizing it.
+            or ".git" in components
+        )
 
         if os.path.isabs(path) or ".." in components or escapes or in_git_dir:
             unsafe.append(path)

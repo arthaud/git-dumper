@@ -38,9 +38,12 @@ def printf(msg: str, *, file: TextIO = sys.stdout) -> None:
 
 def is_html(response: requests.Response) -> bool:
     """Return True if the response is a HTML webpage"""
+    # Media types are case-insensitive (RFC 9110): a server answering
+    # "Text/HTML" is still serving an HTML page, and saving it as a
+    # git object/ref file poisons the dump.
     return (
         "Content-Type" in response.headers
-        and "text/html" in response.headers["Content-Type"]
+        and "text/html" in response.headers["Content-Type"].lower()
     )
 
 
@@ -184,10 +187,7 @@ def verify_response(
                 f"{max_response_bytes}-byte limit"
             )
 
-    if (
-        "Content-Type" in response.headers
-        and "text/html" in response.headers["Content-Type"]
-    ):
+    if is_html(response):
         return "responded with HTML"
 
     return None
@@ -1088,7 +1088,11 @@ def fetch_git(
     # use .git/objects/info/packs to find packs
     info_packs_path = directory / ".git" / "objects" / "info" / "packs"
     if info_packs_path.exists():
-        info_packs = info_packs_path.read_text()
+        # Downloaded bytes are attacker-controlled: a binary
+        # error page saved here must not abort the dump with
+        # UnicodeDecodeError. The SHA1 regex below simply
+        # finds nothing in undecodable content.
+        info_packs = info_packs_path.read_text(errors="replace")
 
         for sha1 in re.findall(r"pack-([a-f0-9]{40})\.pack", info_packs):
             tasks.append(f".git/objects/pack/pack-{sha1}.idx")
@@ -1116,7 +1120,7 @@ def fetch_git(
         if not filepath.exists():
             continue
 
-        content = filepath.read_text()
+        content = filepath.read_text(errors="replace")
 
         for obj_match in re.findall(r"(^|\s)([a-f0-9]{40})($|\s)", content):
             objs.add(obj_match[1])

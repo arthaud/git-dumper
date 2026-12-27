@@ -80,6 +80,21 @@ def is_safe_path(path: str, directory: Path) -> bool:
     return target.is_relative_to(root)
 
 
+def is_valid_branch_name(branch: str) -> bool:
+    """Return True if `branch` is a branch name worth probing for.
+
+    Slashes are allowed (`feature/foo` is the common case), but no
+    component may be `.` or `..`: the name becomes a path under
+    `.git/refs/heads/`, so a dot component would probe outside it.
+    """
+    return (
+        ".." not in branch
+        and re.fullmatch(r"[A-Za-z0-9\-._]+(/[A-Za-z0-9\-._]+)*", branch)
+        is not None
+        and "." not in branch.split("/")
+    )
+
+
 def get_indexed_files(text: str, directory: Path) -> list[str]:
     """Return all the files in the directory index webpage"""
     html = bs4.BeautifulSoup(text, "html.parser")
@@ -455,10 +470,21 @@ class RecursiveDownloadWorker(DownloadWorker):
                 f"[{response.status_code}]\n"
             )
 
+            # A directory redirect: the Location may be relative
+            # (`objects/`) or absolute, and 307/308 preserve the
+            # request method just as 301/302 do for a directory.
+            # Only its last component is compared, and the task
+            # queued is the original path with a trailing slash,
+            # so a redirect elsewhere is never followed.
+            location_path = urllib.parse.urlparse(
+                response.headers.get("Location", "")
+            ).path
             if (
-                response.status_code in (301, 302)
-                and "Location" in response.headers
-                and response.headers["Location"].endswith(filepath + "/")
+                response.status_code in (301, 302, 307, 308)
+                and not filepath.endswith("/")
+                and location_path.endswith("/")
+                and location_path.rstrip("/").rsplit("/", 1)[-1]
+                == filepath.rsplit("/", 1)[-1]
             ):
                 return [filepath + "/"]
 
@@ -1062,7 +1088,7 @@ def fetch_git(
     # include user-specified branches
     if branches:
         for branch in branches:
-            if not re.match(r"^[A-Za-z0-9\-\._]+$", branch):
+            if not is_valid_branch_name(branch):
                 printf(f"Warning: ignoring invalid branch name '{branch}'\n")
                 continue
             tasks.extend(

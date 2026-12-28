@@ -12,6 +12,7 @@ import subprocess
 import sys
 import traceback
 import urllib.parse
+import zlib
 from collections.abc import Iterable
 from contextlib import closing
 from dataclasses import dataclass
@@ -212,11 +213,10 @@ def get_referenced_sha1(obj_file: dulwich.objects.ShaFile) -> list[str]:
         case dulwich.objects.Blob():
             return []
         case _:
-            printf(
-                f"error: unexpected object type: {obj_file!r}\n",
-                file=sys.stderr,
-            )
-            sys.exit(1)
+            # Raise, do not sys.exit: this runs in a worker process, and a
+            # worker that exits leaves process_tasks waiting forever for a
+            # result that will never arrive.
+            raise ValueError(f"unexpected object type: {obj_file!r}")
 
 
 @dataclass(frozen=True)
@@ -579,9 +579,52 @@ class FindObjectsWorker(DownloadWorker):
         filepath = f".git/objects/{obj[:2]}/{obj[2:]}"
         target = args.directory / filepath
 
-        if target.is_file():
-            printf(f"[-] Already downloaded {args.url}/{filepath}\n")
-        else:
+        # A loose object is only usable if it parses and hashes to the
+        # SHA it was fetched under. A corrupt file (an error page saved
+        # via --any-status, a truncated download, garbage served with a
+        # 200) must not be kept: it would poison every re-run, which
+        # would report "already downloaded" and fail to parse it again,
+        # so the objects it references would never be fetched. Delete
+        # and re-fetch once; if the fresh copy is also unusable, delete
+        # it too and report instead of raising into the worker loop.
+        downloaded = False
+        while True:
+            if target.is_file():
+                if not downloaded:
+                    printf(f"[-] Already downloaded {args.url}/{filepath}\n")
+                # Only established corruption (unparseable object,
+                # empty file, bad zlib stream) or a hash mismatch
+                # justifies deleting the file. Any other failure --
+                # permission errors, an unexpected object type while
+                # walking references, a dulwich bug -- must not
+                # destroy a possibly valid object, so it propagates
+                # to the worker loop, which reports it.
+                try:
+                    obj_file = dulwich.objects.ShaFile.from_path(str(target))
+                except (
+                    dulwich.objects.ObjectFormatException,
+                    dulwich.objects.EmptyFileException,
+                    zlib.error,
+                ) as e:
+                    unusable = str(e)
+                else:
+                    if obj_file.id.decode() == obj:
+                        return get_referenced_sha1(obj_file)
+                    unusable = (
+                        f"object hashes to {obj_file.id.decode()}, not {obj}"
+                    )
+                printf(
+                    f"[-] {args.url}/{filepath} is not a usable object "
+                    f"({unusable}); removing it\n",
+                    file=sys.stderr,
+                )
+                target.unlink(missing_ok=True)
+                if downloaded:
+                    return []
+                downloaded = True
+                continue
+
+            downloaded = True
             with closing(
                 self.session.request(
                     args.method,
@@ -619,10 +662,6 @@ class FindObjectsWorker(DownloadWorker):
                         file=sys.stderr,
                     )
                     return []
-
-        # parse object file to find other objects
-        obj_file = dulwich.objects.ShaFile.from_path(str(target))
-        return get_referenced_sha1(obj_file)
 
 
 def disable_unsafe_git_files(git_dir: Path = Path(".git")) -> None:

@@ -6,6 +6,7 @@ import multiprocessing
 import ntpath
 import os
 import os.path
+import posixpath
 import re
 import socket
 import subprocess
@@ -97,7 +98,19 @@ def get_indexed_files(text: str, directory: Path) -> list[str]:
             and not url.scheme
             and not url.netloc
         ):
-            files.append(url.path)
+            # Normalize "." segments and duplicate slashes. A listing
+            # linking to itself ("./", "objects/./") otherwise queues
+            # ".git/./", ".git/././", ... -- each a distinct task
+            # string, so the seen-set never dedupes and the request
+            # budget is burned re-fetching the same listing. The
+            # trailing slash marking a directory is preserved.
+            path = posixpath.normpath(url.path)
+            if path == ".":
+                continue
+            if url.path.endswith("/"):
+                path += "/"
+            if path not in files:
+                files.append(path)
 
     return files
 

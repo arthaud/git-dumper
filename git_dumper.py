@@ -44,6 +44,23 @@ def is_html(response: requests.Response) -> bool:
     )
 
 
+def normalize_base_url(url: str) -> str:
+    """Return the site root a user-supplied URL points at.
+
+    The URL may name the repository root, its `.git` directory or the
+    `.git/HEAD` file; strip those suffixes so the caller can append
+    `/.git/...` itself. Only whole path segments are stripped: a
+    repository served from a path that merely ends in the letters
+    `HEAD` (e.g. `/myHEAD`) is a root, not a HEAD file.
+    """
+    url = url.rstrip("/")
+    if url.endswith("/HEAD"):
+        url = url[: -len("/HEAD")].rstrip("/")
+    if url.endswith("/.git"):
+        url = url[: -len("/.git")].rstrip("/")
+    return url
+
+
 def normalized_name(name: str) -> str:
     """Return `name` as a case-insensitive filesystem would see it.
 
@@ -839,6 +856,7 @@ def fetch_git(
     assert jobs >= 1, "invalid number of jobs"
     assert retry >= 1, "invalid number of retries"
     assert timeout >= 1, "invalid timeout"
+    assert max_requests >= 0, "invalid request budget"
     assert max_response_bytes >= 0, "invalid max response bytes"
 
     budget = RequestBudget(max_requests)
@@ -860,9 +878,7 @@ def fetch_git(
         printf(f"Warning: Destination '{directory}' is not empty\n")
 
     # find base url
-    url = url.rstrip("/")
-    url = url.removesuffix("HEAD").rstrip("/")
-    url = url.removesuffix(".git").rstrip("/")
+    url = normalize_base_url(url)
 
     worker_args = WorkerArgs(
         url,
@@ -1301,6 +1317,9 @@ def main() -> None:
     # timeout
     if args.timeout < 1:
         parser.error(f"invalid timeout, got `{args.timeout}`")
+
+    if args.budget < 0:
+        parser.error(f"invalid request budget, got `{args.budget}`")
 
     if args.max_response_bytes < 0:
         parser.error(

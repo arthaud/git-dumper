@@ -1317,7 +1317,12 @@ def main() -> None:
                     f"http header must have the form NAME=VALUE, got `{header}`"
                 )
             name, value = tokens
-            http_headers[name.strip()] = value.strip()
+            name = name.strip()
+            # RFC 9110 token; an empty or invalid name otherwise only
+            # fails later, as an "unable to connect" error on HEAD.
+            if not re.fullmatch(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+", name):
+                parser.error(f"invalid http header name, got `{name}`")
+            http_headers[name] = value.strip()
 
     # proxy
     if args.proxy:
@@ -1334,6 +1339,8 @@ def main() -> None:
             m = re.match(pattern, args.proxy)
             if m:
                 username, password, host, port = m.groups()
+                if not host or not 1 <= int(port) <= 65535:
+                    parser.error(f"invalid proxy, got `{args.proxy}`")
                 socks.setdefaultproxy(
                     proxy_type,
                     host,

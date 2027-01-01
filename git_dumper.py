@@ -6,6 +6,7 @@ import multiprocessing
 import ntpath
 import os
 import os.path
+import queue
 import re
 import socket
 import subprocess
@@ -78,6 +79,24 @@ def is_safe_path(path: str, directory: Path) -> bool:
     root = directory.resolve()
     target = root.joinpath(*normalized.split("/")).resolve()
     return target.is_relative_to(root)
+
+
+def target_escapes(filepath: str, directory: Path) -> bool:
+    """Return True if writing `filepath` would land outside `directory`.
+
+    The task paths are internal, but the destination may already contain
+    symlinks (a reused output directory, a symlinked `.git`), and opening
+    the target for writing follows them: without this check a server
+    response overwrites whatever the symlink points at, outside the dump.
+    """
+    if is_safe_path(filepath, directory):
+        return False
+    printf(
+        f"[-] Refusing to write {filepath}: it resolves outside "
+        f"the output directory\n",
+        file=sys.stderr,
+    )
+    return True
 
 
 def get_indexed_files(text: str, directory: Path) -> list[str]:
@@ -343,7 +362,17 @@ def process_tasks(
 
     # collect task results
     while num_pending_tasks > 0:
-        task_result = done_queue.get(block=True)
+        try:
+            task_result = done_queue.get(timeout=0.5)
+        except queue.Empty:
+            # A worker that dies in init() (e.g. a bad client certificate)
+            # never reports back; without this the parent blocks forever.
+            if not any(p.is_alive() for p in processes):
+                raise RuntimeError(
+                    "all download workers exited before finishing; "
+                    "see the worker tracebacks above"
+                ) from None
+            continue
         num_pending_tasks -= 1
 
         for task in task_result:
@@ -389,6 +418,8 @@ class DownloadWorker(Worker):
             )
 
     def do_task(self, filepath: str, /, args: WorkerArgs) -> list[str]:
+        if target_escapes(filepath, args.directory):
+            return []
         target = args.directory / filepath
         if target.is_file():
             printf(f"[-] Already downloaded {args.url}/{filepath}\n")
@@ -436,6 +467,8 @@ class RecursiveDownloadWorker(DownloadWorker):
     """Download a directory recursively"""
 
     def do_task(self, filepath: str, /, args: WorkerArgs) -> list[str]:
+        if target_escapes(filepath, args.directory):
+            return []
         target = args.directory / filepath
         if target.is_file():
             printf(f"[-] Already downloaded {args.url}/{filepath}\n")
@@ -517,6 +550,8 @@ class FindRefsWorker(DownloadWorker):
     """Find refs/"""
 
     def do_task(self, filepath: str, /, args: WorkerArgs) -> list[str]:
+        if target_escapes(filepath, args.directory):
+            return []
         with closing(
             self.session.request(
                 args.method,
@@ -577,6 +612,8 @@ class FindObjectsWorker(DownloadWorker):
 
     def do_task(self, obj: str, /, args: WorkerArgs) -> list[str]:
         filepath = f".git/objects/{obj[:2]}/{obj[2:]}"
+        if target_escapes(filepath, args.directory):
+            return []
         target = args.directory / filepath
 
         if target.is_file():
